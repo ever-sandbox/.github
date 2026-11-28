@@ -1,0 +1,19 @@
+# hermes-org.yml da org sandbox. Fonte: hermes setup org (publicado no repo .github).
+version: 1
+engine:
+  repo: ever-sandbox/hermes-engine
+  ref: hermes/v0.3.0
+registry: ghcr.io/ever-sandbox
+runner: ubuntu-latest
+aprovadores_padrao: [rosthansilva]
+seguranca:
+  nivel_minimo: wood
+  modo_minimo: observe
+waivers:
+  max_dias: 90
+  nunca_dispensaveis: [secrets, critical-vuln]
+governanca:
+  repositorios: [hermes-engine, hermes-portal, sandbox-monorepo, sandbox-single]
+  aprovacoes_minimas: 0
+  code_owners: false
+  fila_de_merge: false
