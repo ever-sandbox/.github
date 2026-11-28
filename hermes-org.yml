@@ -2,7 +2,7 @@
 version: 1
 engine:
   repo: ever-sandbox/hermes-engine
-  ref: hermes/v0.5.1
+  ref: hermes/v0.6.0
 registry: ghcr.io/ever-sandbox
 runner: ubuntu-latest
 aprovadores_padrao: [rosthansilva]
@@ -17,3 +17,7 @@ governanca:
   aprovacoes_minimas: 0
   code_owners: false
   fila_de_merge: false
+  # TEMPORÁRIO: validação do sandbox com uma única pessoa (ADR 0008 do engine).
+  modo_dev:
+    expira: 2026-12-31
+    motivo: validação inicial do sandbox com uma única pessoa
