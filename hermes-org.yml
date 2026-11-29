@@ -2,7 +2,7 @@
 version: 1
 engine:
   repo: ever-sandbox/hermes-engine
-  ref: hermes/v0.21.0
+  ref: hermes/v0.22.0
 registry: ghcr.io/ever-sandbox
 runner: ubuntu-latest
 aprovadores_padrao: [rosthansilva]
@@ -21,3 +21,7 @@ governanca:
   modo_dev:
     expira: 2026-12-31
     motivo: validação inicial do sandbox com uma única pessoa
+# Como o Hermes se apresenta nos PRs e comentários desta org (ADR 0017 do engine).
+identidade:
+  nome: Ever Sandbox
+  documentacao: https://ever-sandbox.github.io/hermes-docs/
