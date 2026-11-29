@@ -2,7 +2,7 @@
 version: 1
 engine:
   repo: ever-sandbox/hermes-engine
-  ref: hermes/v0.23.1
+  ref: hermes/v0.24.0
 registry: ghcr.io/ever-sandbox
 runner: ubuntu-latest
 aprovadores_padrao: [rosthansilva]
@@ -16,7 +16,7 @@ governanca:
   repositorios: [hermes-engine, hermes-portal, demo-varejo-loja, sandbox-single]
   aprovacoes_minimas: 0
   code_owners: false
-  fila_de_merge: false
+  fila_de_merge: true  # ADR 0018: reavalia o PR contra a main atual
   # TEMPORÁRIO: validação do sandbox com uma única pessoa (ADR 0008 do engine).
   modo_dev:
     expira: 2026-12-31
