@@ -2,10 +2,11 @@
 version: 1
 engine:
   repo: ever-sandbox/hermes-engine
-  ref: hermes/v0.27.0
+  ref: hermes/v0.28.0
 registry: ghcr.io/ever-sandbox
 runner: ubuntu-latest
 aprovadores_padrao: [rosthansilva]
+administradores: [rosthansilva]  # ADR 0023: veem as políticas no portal
 seguranca:
   nivel_minimo: wood
   modo_minimo: observe
