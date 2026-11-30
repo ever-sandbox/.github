@@ -13,7 +13,7 @@ waivers:
   max_dias: 90
   nunca_dispensaveis: [secrets, critical-vuln]
 governanca:
-  repositorios: [hermes-engine, hermes-portal, demo-varejo-loja, sandbox-single]
+  repositorios: [hermes-engine, hermes-portal, demo-varejo-loja, sandbox-single, tutorial-validacao]
   aprovacoes_minimas: 0
   code_owners: false
   fila_de_merge: true  # ADR 0018: reavalia o PR contra a main atual
