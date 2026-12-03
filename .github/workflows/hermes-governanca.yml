@@ -16,8 +16,8 @@ permissions:
 
 jobs:
   governanca:
-    uses: ever-sandbox/hermes-engine/.github/workflows/org-setup.yml@hermes/v0.30.0
+    uses: ever-sandbox/hermes-engine/.github/workflows/org-setup.yml@hermes/v0.30.1
     with:
-      engine-ref: hermes/v0.30.0
+      engine-ref: hermes/v0.30.1
     secrets:
       hermes-token: ${{ secrets.HERMES_PAT }}
