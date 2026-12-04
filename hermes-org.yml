@@ -19,10 +19,6 @@ governanca:
   code_owners: false
   fila_de_merge: true  # ADR 0018: reavalia o PR contra a main atual
   modo_dev_no_repo: true  # ADR 0022: repos podem ligar o próprio modo desenvolvimento
-  # TEMPORÁRIO: validação do sandbox com uma única pessoa (ADR 0008 do engine).
-  modo_dev:
-    expira: 2026-12-31
-    motivo: validação inicial do sandbox com uma única pessoa
 # Como o Hermes se apresenta nos PRs e comentários desta org (ADR 0017 do engine).
 identidade:
   nome: Ever Sandbox
