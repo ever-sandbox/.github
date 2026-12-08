@@ -1,6 +1,3 @@
-# TODO: fixar na primeira tag do engine que trouxer org-simular.yml (hermes/v0.42.0 ou maior),
-# depois da release. Antes dela este workflow não roda: por isso o PR fica em rascunho.
-#
 # CI do hermes-org.yml no repo .github (ADR 0036, §5). No PR que muda o arquivo, valida o schema
 # e simula a config nova sobre cada repositório que usa o Hermes; o resultado vira um comentário
 # do PR ("estes N repositórios ficariam vermelhos"). Fixe a mesma tag no uses e no engine-ref.
@@ -8,7 +5,8 @@ name: hermes-org-simular
 
 on:
   pull_request:
-    paths: [hermes-org.yml]
+    # O próprio caller também: trocar a versão do engine aqui roda a simulação (sem diferença).
+    paths: [hermes-org.yml, .github/workflows/hermes-org-simular.yml]
 
 permissions:
   contents: read
