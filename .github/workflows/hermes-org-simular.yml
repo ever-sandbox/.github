@@ -1,0 +1,24 @@
+# CI do hermes-org.yml no repo .github (ADR 0036, §5). No PR que muda o arquivo, valida o schema
+# e simula a config nova sobre cada repositório que usa o Hermes; o resultado vira um comentário
+# do PR ("estes N repositórios ficariam vermelhos"). Fixe a mesma tag no uses e no engine-ref.
+name: hermes-org-simular
+
+on:
+  pull_request:
+    # O próprio caller também: trocar a versão do engine aqui roda a simulação (sem diferença).
+    paths: [hermes-org.yml, .github/workflows/hermes-org-simular.yml]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  simular:
+    uses: ever-sandbox/hermes-engine/.github/workflows/org-simular.yml@hermes/v0.42.0
+    with:
+      engine-ref: hermes/v0.42.0
+    secrets:
+      # App Hermes Leitura (ADR 0027): lê o hermes.yml de cada repositório da org.
+      HERMES_LEITURA_CHAVE: ${{ secrets.HERMES_LEITURA_CHAVE }}
+      # PAT de reserva: só sem a App Leitura (precisa ler os repositórios da org).
+      hermes-token: ${{ secrets.HERMES_PAT }}
