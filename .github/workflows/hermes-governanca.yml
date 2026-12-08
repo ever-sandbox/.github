@@ -16,9 +16,9 @@ permissions:
 
 jobs:
   governanca:
-    uses: ever-sandbox/hermes-engine/.github/workflows/org-setup.yml@hermes/v0.38.1
+    uses: ever-sandbox/hermes-engine/.github/workflows/org-setup.yml@hermes/v0.38.2
     with:
-      engine-ref: hermes/v0.38.1
+      engine-ref: hermes/v0.38.2
     secrets:
       # App Hermes Governança (ADR 0027): a chave só existe no environment hermes-governanca.
       HERMES_GOVERNANCA_CHAVE: ${{ secrets.HERMES_GOVERNANCA_CHAVE }}
