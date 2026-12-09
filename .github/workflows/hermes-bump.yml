@@ -1,0 +1,66 @@
+# Saída em anéis do engine (ADR 0036, §4): em dia útil, abre o PR de bump (hermes/bump-X.Y.Z)
+# em cada repositório cujo anel chegou, conforme o bloco hermes do hermes-org.yml. Idempotente:
+# rodar de novo atualiza o PR aberto e não reabre o que o time fechou. Para pausar, abra uma issue
+# com a etiqueta hermes-segurar-anel (fica registrado por quê); não desligue o workflow.
+#
+# O robô roda na versão do engine da org (variable HERMES_ENGINE_REF, que o hermes setup org
+# publica a partir do engine.ref do hermes-org.yml).
+name: hermes-bump
+
+on:
+  schedule:
+    - cron: "23 12 * * 1-5"   # dias úteis, 09:23 em Brasília
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Só mostra o plano (nenhum PR aberto).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hermes-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ${{ vars.HERMES_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    # Sem a variable (criada pelo setup org com a App pronta) não há environment: o GitHub criaria
+    # um sem proteção.
+    environment: ${{ vars.HERMES_GOVERNANCA_AMBIENTE == 'hermes-governanca' && 'hermes-governanca' || '' }}
+    env:
+      HERMES_TEM_APP: ${{ vars.HERMES_GOVERNANCA_CLIENT_ID != '' && secrets.HERMES_GOVERNANCA_CHAVE != '' }}
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest
+          ignore-empty-workdir: true
+      # App Hermes Governança (escreve conteúdo, PRs e workflows); sem ela, o PAT de reserva.
+      - id: app
+        if: env.HERMES_TEM_APP == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HERMES_GOVERNANCA_CLIENT_ID }}
+          private-key: ${{ secrets.HERMES_GOVERNANCA_CHAVE }}
+          owner: ${{ github.repository_owner }}
+      - name: hermes bump
+        run: |
+          if [ -z "$HERMES_ENGINE_REPO" ] || [ -z "$HERMES_ENGINE_REF" ]; then
+            echo "::error::variables HERMES_ENGINE_REPO/HERMES_ENGINE_REF ausentes: rode o hermes setup org"
+            exit 2
+          fi
+          args=(--org "$HERMES_ORG")
+          [ "$HERMES_DRY_RUN" = true ] && args+=(--dry-run)
+          uvx --from "git+https://github.com/$HERMES_ENGINE_REPO@$HERMES_ENGINE_REF" hermes bump "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          HERMES_ENGINE_REPO: ${{ vars.HERMES_ENGINE_REPO }}
+          HERMES_ENGINE_REF: ${{ vars.HERMES_ENGINE_REF }}
+          HERMES_DRY_RUN: ${{ inputs.dry-run || false }}
+          HERMES_ORG: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HERMES_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
