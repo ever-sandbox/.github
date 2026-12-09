@@ -140,8 +140,9 @@ perde (Releases) se recria a partir das tags.
 > No `--mirror` puro, o GitHub recusa `refs/pull/*` (somente leitura) e o push tem semântica de
 > force. Use o push explícito abaixo: só branches e tags, sem `+`, sem force.
 
-**Com o script** (faz os passos abaixo em todos os repositórios, sem force, e confere os IDs de
-target e os overlays de prod sem digest):
+**Com o script** (faz os passos abaixo em todos os repositórios, sem force, e confere os overlays
+de prod sem digest; desde o engine v0.44.0 a imagem é `<registry>/<repositório>/<target>`, então
+o mesmo ID de target em dois repositórios não colide):
 
 ```bash
 scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA                       # simulação
@@ -215,7 +216,8 @@ produtos). Variables e secrets do próprio repositório aparecem como pendência
 - [ ] Pacote `hermes-liquibase` → Package settings → **Manage Actions access**: dê leitura a cada
   repositório com banco (ou visibilidade interna + acesso pelos repos). O cluster precisa de leitura
   também (seção 9).
-- [ ] Imagens de produto (`<target>` e `<target>-banco`) **não se copiam**: a assinatura delas
+- [ ] Imagens de produto (`<repositório>/<target>` e `<repositório>/<target>-banco`) **não se
+  copiam**: a assinatura delas
   aponta para o workflow do engine do sandbox e não vale na org nova. Cada produto faz um push novo
   na `main` (build + assinatura na org nova) antes da primeira promoção.
 - [ ] Imagens de terceiros (Liquibase, Node, distroless, .NET) vêm de registries públicos fixadas
@@ -341,7 +343,7 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 |---|---|---|---|
 | `HERMES_ENGINE_REPO` | org | `NOVA_ORG/hermes-engine`; o `hermes-bump` instala o engine daqui | script ou `setup org` |
 | `HERMES_ENGINE_REF` | org | versão do engine do robô de bump | script (`--engine-ref`) ou `setup org` (do `engine.ref`) |
-| `HERMES_REGISTRY` | org (repo sobrescreve) | prefixo das imagens publicadas | script ou `setup org` (do `registry`) |
+| `HERMES_REGISTRY` | org | raiz das imagens: cada target publica em `<raiz>/<repositório>/<target>` (engine v0.44.0; não use mais variable por repo) | script ou `setup org` (do `registry`) |
 | `HERMES_RUNNER` | org | `runs-on` de todos os jobs | script ou `setup org` (do `runner`) |
 | `HERMES_GOVERNANCA_CLIENT_ID` | org | emitir token da App Governança | página da App → Client ID |
 | `HERMES_LEITURA_CLIENT_ID` | org | emitir token da App Leitura | página da App → Client ID |
@@ -483,9 +485,12 @@ O portal **não pode** reaproveitar credencial do sandbox: o client secret do OA
   `https://github.com/ORG_ANTIGA/<repo>.git` para `https://github.com/NOVA_ORG/<repo>.git`.
   Com repos internos, o Argo precisa de credencial: GitHub App só leitura (Contents: read) ou deploy
   key por repo, num `repo-creds` com prefixo `https://github.com/NOVA_ORG/`.
-- [ ] **Imagens**: overlays (`infra/kubernetes/kustomize/<target>/overlays/<env>`) trocam
-  `ghcr.io/ORG_ANTIGA/...` por `HERMES_REGISTRY` novo (nomes em `kustomization.yaml` e
-  `banco.yaml`). Faça no PR de troca de referências do produto (passo 2) e espere o primeiro build.
+- [ ] **Imagens**: a base e os overlays (`infra/kubernetes/kustomize/<target>/`) trocam
+  `ghcr.io/ORG_ANTIGA/...` pelo registry novo, já no nome `<registry>/<repositório>/<target>`
+  (`image:` da base, `name` das entradas de `images:` e `imagem:` do `banco.yaml`; apague o
+  `newName`, se houver). Faça no PR de troca de referências do produto (passo 2) e espere o
+  primeiro build. No GHCR cada imagem é um pacote próprio: o token do cluster precisa ler cada
+  `<repositório>/<target>` (e `-banco`).
 - [ ] **imagePullSecret** em cada namespace de ambiente, com leitura no registry novo (GHCR:
   token de conta de serviço com `read:packages`; GitHub App não serve para o GHCR).
 - [ ] D3: relay/runner para o retorno do Argo ou `implantacao.confirmar: false`.
@@ -538,7 +543,7 @@ Rode na ordem; cada item depende do anterior.
   **push protection**.
 - [ ] `hermes-liquibase:0.43.2` existe em `ghcr.io/nova_org` e um repo com banco consegue puxá-la.
 - [ ] Num produto canário (`sandbox-single`): PR pequeno → `Hermes CI` verde → merge pela fila →
-  build publica `ghcr.io/nova_org/<target>` assinada → PR de promoção aberto pela **App Entrega**
+  build publica `ghcr.io/nova_org/<repositório>/<target>` assinada → PR de promoção aberto pela **App Entrega**
   (autor = App, sem `⚠`) → aprovação por outra pessoa → merge → Argo sincroniza `dev` → Deployment
   aparece no repo.
 - [ ] Promoção até `prod` com o aceite (quatro olhos) e o Teams avisando, se configurado.

@@ -22,8 +22,8 @@
 #
 # O que confere (aprendido no ensaio do hermes novo, 09/12/2026):
 #   - repositório privado em org no plano Free não tem rulesets, fila de merge nem environments;
-#   - o nome da imagem é <registry>/<ID do target> para a org inteira: dois repositórios com o
-#     mesmo ID de target disputam o mesmo pacote (403 no push do segundo);
+#   - desde o engine v0.44.0 a imagem é <registry>/<repositório>/<ID do target>: o mesmo ID em
+#     dois repositórios não colide, e a variable HERMES_REGISTRY por repo não é mais necessária;
 #   - overlay de prod sem digest (gerado pelo hermes novo até a v0.43.1) reprova com CFG011 no
 #     primeiro PR que mexer no render de prod.
 #
@@ -195,8 +195,8 @@ for repo in "${REPOS[@]}"; do
 done
 
 # --- 3. targets: IDs e overlays de produção -----------------------------------------------------
-titulo "3. Targets (nome da imagem e overlays de prod)"
-declare -A DONO=()
+titulo "3. Targets (overlays de prod)"
+declare -A VISTO=()
 for repo in "${REPOS[@]}"; do
   padrao="$(ler "repos/$FROM/$repo" '.default_branch')"
   [ -n "$padrao" ] || continue
@@ -205,16 +205,8 @@ for repo in "${REPOS[@]}"; do
   for caminho in "${arvore[@]}"; do
     [ -n "$caminho" ] || continue
     id="$(cut -d/ -f4 <<<"$caminho")"
-    if [[ "$caminho" == */base/kustomization.yaml ]]; then
-      if [ -n "${DONO[$id]:-}" ] && [ "${DONO[$id]}" != "$repo" ]; then
-        pendente "target $id em ${DONO[$id]} e $repo: mesma imagem no registry; renomeie um ou dê a um deles a variable HERMES_REGISTRY com prefixo próprio"
-      fi
-      DONO[$id]="$repo"
-      outro="$(ler "orgs/$ORG/packages/container/$id" '.repository.full_name // ""')"
-      if [ -n "$outro" ] && [ "${outro,,}" != "${ORG,,}/${repo,,}" ]; then
-        pendente "imagem $id já é pacote de $outro na org $ORG (403 no push de $repo)"
-      fi
-    fi
+    # Imagem <registry>/<repositório>/<ID> (engine v0.44.0): o ID só é único no repositório.
+    [[ "$caminho" == */base/kustomization.yaml ]] && VISTO["$repo/$id"]=1
     if [[ "$caminho" == */overlays/prod/kustomization.yaml ]]; then
       if ! gh api -H "Accept: application/vnd.github.raw" "repos/$FROM/$repo/contents/$caminho?ref=$padrao" \
         2>/dev/null | grep -q 'digest:'; then
@@ -227,13 +219,17 @@ done
 for repo in "${REPOS[@]}"; do
   for v in $(ler "repos/$FROM/$repo/actions/variables" '.variables[].name'); do
     valor="$(ler "repos/$FROM/$repo/actions/variables/$v" '.value')"
+    if [ "$v" = HERMES_REGISTRY ]; then
+      pendente "$repo: não recrie a variable HERMES_REGISTRY (na origem: $valor): desde o engine v0.44.0 a imagem já leva o nome do repositório e o registry vem do hermes-org.yml"
+      continue
+    fi
     pendente "$repo: recrie a variable $v (na origem: ${valor//$FROM_L/$ORG_L})"
   done
   for v in $(ler "repos/$FROM/$repo/actions/secrets" '.secrets[].name'); do
     pendente "$repo: recrie o secret $v (valor novo, nunca copiado)"
   done
 done
-[ "${#DONO[@]}" -gt 0 ] && info "${#DONO[@]} target(s) conferido(s)" || info "nenhum target nos repositórios pedidos"
+[ "${#VISTO[@]}" -gt 0 ] && info "${#VISTO[@]} target(s) conferido(s)" || info "nenhum target nos repositórios pedidos"
 
 # --- 4. referências à org antiga ----------------------------------------------------------------
 titulo "4. Referências a $FROM"
