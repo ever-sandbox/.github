@@ -1,0 +1,32 @@
+# Gerado por hermes setup org (ADR 0038). Pedido de repositório por issue: o portal abre a issue
+# "hermes: criar <nome>" com o pedido; o Hermes publica o plano, um admin comenta /aprovar (ou
+# /recusar <motivo>) e o Hermes cria o repositório com a App Hermes Governança.
+name: hermes-novo-repo
+
+on:
+  issues:
+    types: [opened, edited, reopened, labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write   # plano, respostas, etiquetas
+
+# Um pedido por vez: a edição e o /aprovar da mesma issue não correm juntos.
+concurrency:
+  group: hermes-novo-repo-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  pedido:
+    uses: ever-sandbox/hermes-engine/.github/workflows/novo-repo.yml@hermes/v0.43.0
+    with:
+      engine-ref: hermes/v0.43.0
+    secrets:
+      # App Hermes Governança (ADR 0027): a chave só existe no environment hermes-governanca.
+      HERMES_GOVERNANCA_CHAVE: ${{ secrets.HERMES_GOVERNANCA_CHAVE }}
+      # Opcional: lê os times de administradores (<org>*<time>).
+      HERMES_LEITURA_CHAVE: ${{ secrets.HERMES_LEITURA_CHAVE }}
+      # PAT de reserva: só sem token de App (a org pode proibir com governanca.permitir_pat).
+      hermes-token: ${{ secrets.HERMES_PAT }}
