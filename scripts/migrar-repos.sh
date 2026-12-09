@@ -3,6 +3,12 @@
 # viaja, cria o repo, copia branches e tags (sem force), recria as Releases, copia as imagens
 # implantadas (--copiar-imagens) e, com --trocar-refs, abre em cada repo o PR que troca as
 # referências à org antiga, fixa a versão do engine e aponta os overlays para o registry novo.
+#
+# Repositório que já existe no destino com trabalho próprio (ex.: o .github de uma org que já
+# está em uso) entra no modo mesclar: nenhum push de branch ou tag, nenhuma troca de branch
+# padrão, de Actions ou de configuração, nenhuma Release. Só um PR (hermes/adocao) com os arquivos
+# da origem que faltam no destino, já com as referências da org nova; arquivo que existe com outro
+# conteúdo nunca é sobrescrito: vira conflito no PR e nas pendências.
 # Complementa o scripts/bootstrap-enterprise.sh (que prepara a org) e cobre a seção 2 do roteiro
 # (docs/migracao-enterprise.md).
 #
@@ -43,6 +49,12 @@
 # Precisa de: gh autenticado como owner da org de destino (escopos admin:org, repo, workflow) e
 # git; com --copiar-imagens, crane, oras, docker buildx ou skopeo, com login nos dois registries.
 # Idempotente: o que já está no destino só mostra "ok". Nunca usa force.
+#
+# Situação de cada repositório no destino (seção 4 mostra):
+#   ausente      não existe: cria e copia branches, tags e Releases
+#   vazio        existe sem nenhum commit: copia
+#   copia-nossa  todos os commits do destino vieram da origem (cópia anterior): completa a cópia
+#   existente    tem commits que não vieram da origem: modo mesclar (PR, nada sobrescrito)
 set -euo pipefail
 
 ORG=""
@@ -59,6 +71,9 @@ PLATAFORMA=(hermes-engine .github hermes-portal hermes-docs hermes-politicas)
 PENDENTES=()
 ERROS=0
 REF_RE='^hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+RAMO_ADOCAO=hermes/adocao
+# Só para os testes (repositórios locais): de onde o git clona. O gh continua o de verdade.
+GIT_BASE="${MIGRAR_GIT_BASE:-https://github.com}"
 
 uso() {
   awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
@@ -134,8 +149,15 @@ ler() {
 arquivo() { gh api -H "Accept: application/vnd.github.raw" "repos/$1/contents/$2?ref=$3" 2>/dev/null || true; }
 # git com a credencial do gh (sem gravar token em disco nem na URL).
 g() { git -c credential.helper= -c credential.helper='!gh auth git-credential' "$@"; }
-url() { printf 'https://github.com/%s/%s.git' "$1" "$2"; }
-refs() { g ls-remote --heads --tags "$(url "$1" "$2")" 2>/dev/null | grep -v '\^{}$' | sort || true; }
+url() { printf '%s/%s/%s.git' "$GIT_BASE" "$1" "$2"; }
+refs() { g ls-remote --heads --tags "$(url "$1" "$2")" 2>/dev/null | grep -v '\^{}$' | LC_ALL=C sort || true; }
+# Autor dos commits dos PRs: quem roda o script (e-mail noreply do GitHub).
+autor_git() {
+  local login id
+  login="$(gh api user --jq .login)"
+  id="$(gh api user --jq '.id|tostring')"
+  printf '%s\n%s+%s@users.noreply.github.com\n' "$login" "$id" "$login"
+}
 plataforma() {
   local p
   for p in "${PLATAFORMA[@]}"; do [ "$p" = "$1" ] && return 0; done
@@ -215,6 +237,72 @@ dentro { fechar(); if (modo != "listar") print; next }
 END { if (dentro) fechar() }
 '
 overlay() { awk -v modo="$1" -v alvo="$2" -v novo_app="$3" -v novo_banco="$4" "$OVERLAY_AWK"; }
+
+# Histórico fica como está: CHANGELOG, ADRs, candidatas, hotfixes. Os manifests do Kustomize são
+# tratados à parte (a base e o banco.yaml mantêm o nome antigo como chave, ADR 0039).
+EXCLUIR=(':!CHANGELOG.md' ':!docs/adr/**' ':!**/package-lock.json' ':!infra/kubernetes/kustomize/**'
+  ':!infra/releases/**' ':!.hermes/**')
+# Em DIR (clone de REPO, árvore de trabalho): troca as referências a FROM, fixa a versão do engine e
+# aponta os overlays para o registry novo. Usada pelo PR de referências (seção 7) e pelo modo
+# mesclar (seção 4). Deixa em SUB_ARQUIVOS, SUB_PINS e SUB_OVERLAYS quantos arquivos mudaram.
+SUB_ARQUIVOS=0
+SUB_PINS=0
+SUB_OVERLAYS=0
+substituir() {
+  local dir="$1" repo="$2" arquivos f id novo_app origem_f antes antiga oldreg_re
+  SUB_PINS=0
+  SUB_OVERLAYS=0
+  # a. org e registry.
+  mapfile -t arquivos < <(git -C "$dir" grep -l -I -i -F "$FROM" -- . "${EXCLUIR[@]}" || true)
+  SUB_ARQUIVOS=0
+  oldreg_re="${OLDREG//./\\.}"
+  for f in "${arquivos[@]}"; do
+    [ -n "$f" ] || continue
+    SUB_ARQUIVOS=$((SUB_ARQUIVOS + 1))
+    # Repo (uses:, engine.repo, CODEOWNERS @org/time), aprovador org*time, registry e Pages.
+    sed -i -e "s#$oldreg_re#$NEWREG#g" -e "s#ghcr\.io/$FROM_L#$NEWREG#g" \
+      -e "s#$FROM_L\.github\.io#$ORG_L.github.io#g" \
+      -e "s#$FROM/#$ORG/#g" -e "s#@$FROM\b#@$ORG#g" -e "s#$FROM\*#$ORG*#g" "$dir/$f"
+  done
+
+  # b. versão do engine: uses + engine-ref dos callers, engine.ref do hermes.yml/hermes-org.yml
+  # e o uvx do Makefile (o engine não se fixa a si mesmo).
+  if [ "$repo" != hermes-engine ]; then
+    for f in "$dir"/.github/workflows/*.yml "$dir"/.github/workflows/*.yaml; do
+      [ -f "$f" ] || continue
+      grep -qiE "uses:[ \t]*[\"']?$ORG/hermes-engine/\.github/workflows/[^@ ]+@hermes/v" "$f" || continue
+      sed -i -E -e "s#(uses:[ \t]*[\"']?$ORG/hermes-engine/\.github/workflows/[^@[:space:]\"']+@)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#I" \
+        -e "s#^([ \t]*engine-ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" "$f"
+    done
+    for f in hermes.yml hermes-org.yml; do
+      [ -f "$dir/$f" ] || continue
+      sed -i -E -e "/^engine:/,/^[^ \t#]/ s#^([ \t]+ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" \
+        -e "/^engine:[ \t]*\{/ s#(ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" "$dir/$f"
+    done
+    [ ! -f "$dir/Makefile" ] || sed -i -E "s#(/hermes-engine@)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#g" "$dir/Makefile"
+    SUB_PINS="$(git -C "$dir" diff --numstat -- .github/workflows hermes.yml hermes-org.yml Makefile | grep -c . || true)"
+  fi
+
+  # c. overlays: name fica (a chave da base), newName = <registry novo>/<repo>/<target>, mesmo
+  # digest; o hermes-origem.yaml registra a imagem nova (o cache confere imagem e digest).
+  for f in "$dir"/infra/kubernetes/kustomize/*/overlays/*/kustomization.yaml; do
+    [ -f "$f" ] || continue
+    id="$(basename "$(dirname "$(dirname "$(dirname "$f")")")")"
+    novo_app="$NEWREG/${repo,,}/$id"
+    antes="$(overlay listar "$id" "$novo_app" "$novo_app-banco" <"$f")"
+    overlay reescrever "$id" "$novo_app" "$novo_app-banco" <"$f" >"$f.novo"
+    if cmp -s "$f" "$f.novo"; then rm -f "$f.novo"; else mv "$f.novo" "$f"; SUB_OVERLAYS=$((SUB_OVERLAYS + 1)); fi
+    origem_f="$(dirname "$f")/hermes-origem.yaml"
+    [ -f "$origem_f" ] || continue
+    while IFS='|' read -r papel nome novo_nome _ nova; do
+      [ -n "$nova" ] && [ "$papel" != outro ] || continue
+      for antiga in "$nome" "$novo_nome"; do
+        [ -n "$antiga" ] && [ "$antiga" != "$nova" ] || continue
+        sed -i -E "s#^([ \t]*imagem:[ \t]*)${antiga//./\\.}([ \t]*(\#.*)?)\$#\1$nova\2#" "$origem_f"
+      done
+    done <<<"$antes"
+  done
+}
 
 FROM_L="${FROM,,}"
 ORG_L="${ORG,,}"
@@ -363,24 +451,68 @@ info "congele a origem (sem merge nem promoção) da cópia até o merge dos PRs
 
 # --- 4. repositórios --------------------------------------------------------------------------
 titulo "4. Cópia dos repositórios ($VISIBILIDADE)"
+declare -A CLASSE=()
+# Situação do destino: ausente, vazio, copia-nossa ou existente (ver o cabeçalho).
+classificar() {
+  local repo="$1" origem destino sobra bare sha
+  if ! existe "repos/$ORG/$repo"; then echo ausente; return 0; fi
+  destino="$(refs "$ORG" "$repo")"
+  if [ -z "$destino" ]; then echo vazio; return 0; fi
+  origem="$(refs "$FROM" "$repo")"
+  # As branches que a migração e o Hermes abrem no destino (PR de referências, adoção, setup org,
+  # bump, promoção) não contam: não são trabalho de outra pessoa.
+  sobra="$(LC_ALL=C comm -23 <(printf '%s\n' "$destino") <(printf '%s\n' "$origem") \
+    | grep -Ev $'\trefs/heads/(chore/migracao-org-|hermes/)' || true)"
+  if [ -z "$sobra" ]; then echo copia-nossa; return 0; fi
+  # Ref do destino que a origem não tem igual: ainda é cópia nossa se a ponta é um objeto da
+  # origem (a origem andou depois de uma cópia anterior). Commit que a origem não conhece é
+  # trabalho de outra pessoa.
+  bare="$TRABALHO/classe-$repo.git"
+  if [ ! -d "$bare" ] && ! g clone -q --bare --filter=blob:none "$(url "$FROM" "$repo")" "$bare" 2>/dev/null; then
+    echo existente   # sem como provar que é nossa: trata como de outra pessoa
+    return 0
+  fi
+  while read -r sha _; do
+    [ -n "$sha" ] || continue
+    git -C "$bare" cat-file -e "$sha" 2>/dev/null || { echo existente; return 0; }
+  done <<<"$sobra"
+  echo copia-nossa
+}
+
+# Actions do repo como estavam antes da cópia (ligadas e quais ações), nunca "ligadas" à força.
+actions_antes() { gh api "repos/$ORG/$1/actions/permissions" --jq '[.enabled, (.allowed_actions // "")] | @tsv' 2>/dev/null || true; }
+restaurar_actions() {
+  local repo="$1" ligado="$2" permitidas="$3"
+  [ "$ligado" = true ] || { info "$repo: Actions continuam desligadas, como estavam antes da cópia"; return 0; }
+  if [ -n "$permitidas" ]; then
+    gh api -X PUT "repos/$ORG/$repo/actions/permissions" -F enabled=true -f allowed_actions="$permitidas" --silent && return 0
+  fi
+  gh api -X PUT "repos/$ORG/$repo/actions/permissions" -F enabled=true --silent || erro "$repo: religar as Actions"
+}
+
 copiar() {
-  local repo="$1" origem destino bare padrao
+  local repo="$1" origem destino bare padrao estado ligado permitidas
   origem="$(refs "$FROM" "$repo")"
   destino="$(refs "$ORG" "$repo")"
-  if [ -n "$destino" ] && [ "$origem" = "$destino" ]; then
+  # Tudo o que a origem tem já está igual no destino (branches a mais do Hermes não contam).
+  if [ -n "$destino" ] && [ -z "$(LC_ALL=C comm -23 <(printf '%s\n' "$origem") <(printf '%s\n' "$destino"))" ]; then
     ok "$repo: branches e tags iguais à origem"
     return 0
   fi
   if [ -n "$destino" ]; then
-    # Repo com conteúdo diferente: só acrescenta o que falta (push sem force recusa divergência).
-    aviso "$repo: destino já tem refs diferentes; o push sem force só acrescenta o que falta"
+    aviso "$repo: destino é uma cópia anterior; o push sem force só acrescenta o que falta"
   fi
   info "$repo: $(grep -c refs/heads/ <<<"$origem" || true) branch(es), $(grep -c refs/tags/ <<<"$origem" || true) tag(s)"
   [ "$APPLY" = true ] || { printf '  faria     copiar branches e tags de %s/%s\n' "$FROM" "$repo"; return 0; }
   bare="$TRABALHO/$repo.git"
   g clone -q --bare "$(url "$FROM" "$repo")" "$bare"
-  # Sem Actions durante a cópia: o push da branch padrão dispararia o CI (e a entrega).
-  gh api -X PUT "repos/$ORG/$repo/actions/permissions" -F enabled=false --silent
+  # Sem Actions durante a cópia: o push da branch padrão dispararia o CI (e a entrega). Depois,
+  # volta como estava (desligadas continuam desligadas; a lista de ações permitidas fica).
+  estado="$(actions_antes "$repo")"
+  ligado="${estado%%$'\t'*}"
+  permitidas="${estado#*$'\t'}"
+  [ "$permitidas" != "$estado" ] || permitidas=""
+  [ "$ligado" != true ] || gh api -X PUT "repos/$ORG/$repo/actions/permissions" -F enabled=false --silent
   if g -C "$bare" push -q "$(url "$ORG" "$repo")" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'; then
     printf '  feito     %s: branches e tags copiados\n' "$repo"
   else
@@ -388,7 +520,7 @@ copiar() {
   fi
   padrao="${PADRAO[$repo]:-main}"
   gh api -X PATCH "repos/$ORG/$repo" -f default_branch="$padrao" --silent || erro "$repo: branch padrão"
-  gh api -X PUT "repos/$ORG/$repo/actions/permissions" -F enabled=true --silent
+  restaurar_actions "$repo" "${ligado:-true}" "$permitidas"
   if [ "$(refs "$FROM" "$repo" | grep refs/tags/)" = "$(refs "$ORG" "$repo" | grep refs/tags/)" ]; then
     ok "$repo: tags conferidas"
   else
@@ -410,17 +542,174 @@ releases() {
   info "$repo: marque a Release mais nova como latest (gh release edit <tag> -R $ORG/$repo --latest)"
 }
 
+# O que fazer com um arquivo que existe nos dois lados com conteúdo diferente.
+dica() {
+  case "$1" in
+    CODEOWNERS|.github/CODEOWNERS|docs/CODEOWNERS)
+      echo "una as regras à mão (vale a última linha que casa: a ordem importa)" ;;
+    README*|*/README*) echo "mescle o texto à mão" ;;
+    hermes-org.yml) echo "configuração do Hermes na org: una à mão antes do hermes setup org (ele regrava este arquivo)" ;;
+    .github/workflows/*) echo "workflow com o mesmo nome: compare e una à mão" ;;
+    .gitignore|.gitattributes|.editorconfig|*/.gitignore) echo "una as linhas dos dois" ;;
+    LICENSE*|SECURITY.md|CONTRIBUTING.md|CODE_OF_CONDUCT.md|SUPPORT.md|FUNDING.yml|.github/ISSUE_TEMPLATE/*|ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*|.github/pull_request_template.md|PULL_REQUEST_TEMPLATE*|pull_request_template.md|profile/*|workflow-templates/*)
+      echo "arquivo da comunidade da org: fica o do destino; acrescente à mão o que o Hermes precisar" ;;
+    *) echo "compare e una à mão" ;;
+  esac
+}
+# Lista de caminhos para o corpo do PR, com teto (o corpo do PR tem limite de tamanho).
+# shellcheck disable=SC2016 # crases do Markdown, não expansão
+lista_md() {
+  local teto=300 i=0 c
+  for c in "$@"; do
+    i=$((i + 1))
+    if [ "$i" -gt "$teto" ]; then printf -- '- … e mais %d\n' "$(($# - teto))"; break; fi
+    printf -- '- `%s`\n' "$c"
+  done
+}
+
+# Modo mesclar: o destino tem trabalho próprio. Nada do que existe muda: só um PR na branch padrão
+# dele com os arquivos da origem que faltam (as referências já trocadas para a org nova).
+# Deixa em MESCLA_NOVOS, MESCLA_CONFLITOS, MESCLA_IGUAIS e MESCLA_SUBMODULOS o plano.
+MESCLA_NOVOS=()
+MESCLA_CONFLITOS=()
+MESCLA_SUBMODULOS=()
+MESCLA_IGUAIS=0
+planejar_mescla() {
+  local origem="$1" destino="$2" linha modo caminho pai conflito
+  MESCLA_NOVOS=()
+  MESCLA_CONFLITOS=()
+  MESCLA_SUBMODULOS=()
+  MESCLA_IGUAIS=0
+  while IFS= read -r -d '' linha; do
+    modo="${linha%% *}"
+    caminho="${linha#*$'\t'}"
+    if [ "$modo" = 160000 ]; then MESCLA_SUBMODULOS+=("$caminho"); continue; fi
+    if [ -e "$destino/$caminho" ] || [ -L "$destino/$caminho" ]; then
+      # Igual ao desejado (referências trocadas) ou ao original da origem: nada a fazer.
+      if { [ -f "$destino/$caminho" ] && cmp -s "$origem/$caminho" "$destino/$caminho"; } \
+        || { [ -f "$destino/$caminho" ] && git -C "$origem" cat-file blob "HEAD:$caminho" 2>/dev/null | cmp -s - "$destino/$caminho"; }; then
+        MESCLA_IGUAIS=$((MESCLA_IGUAIS + 1))
+      else
+        MESCLA_CONFLITOS+=("$caminho")
+      fi
+      continue
+    fi
+    # Um diretório do caminho é arquivo no destino: também é conflito.
+    conflito=false
+    pai="$(dirname "$caminho")"
+    while [ "$pai" != . ] && [ "$pai" != / ]; do
+      if [ -e "$destino/$pai" ] && [ ! -d "$destino/$pai" ]; then conflito=true; break; fi
+      pai="$(dirname "$pai")"
+    done
+    if [ "$conflito" = true ]; then MESCLA_CONFLITOS+=("$caminho"); else MESCLA_NOVOS+=("$caminho"); fi
+  done < <(git -C "$origem" ls-files -s -z)
+}
+
+# shellcheck disable=SC2016 # crases do Markdown, não expansão
+mesclar() {
+  local repo="$1" padrao_dst origem destino c pr corpo autor=()
+  origem="$TRABALHO/mesclar-$repo-origem"
+  destino="$TRABALHO/mesclar-$repo-destino"
+  padrao_dst="$(ler "repos/$ORG/$repo" '.default_branch')"
+  padrao_dst="${padrao_dst:-main}"
+  rm -rf "$origem" "$destino"
+  if ! g clone -q --depth 1 --branch "${PADRAO[$repo]}" "$(url "$FROM" "$repo")" "$origem" 2>/dev/null; then
+    erro "$repo: clone da origem"
+    return 0
+  fi
+  if ! g clone -q --depth 1 --branch "$padrao_dst" "$(url "$ORG" "$repo")" "$destino" 2>/dev/null; then
+    erro "$repo: clone de $ORG/$repo ($padrao_dst)"
+    return 0
+  fi
+  # O conteúdo desejado é o da origem com as referências da org nova (o mesmo do --trocar-refs).
+  substituir "$origem" "$repo"
+  planejar_mescla "$origem" "$destino"
+  info "$repo: ${#MESCLA_NOVOS[@]} arquivo(s) novo(s), ${#MESCLA_CONFLITOS[@]} conflito(s), $MESCLA_IGUAIS igual(is) (base: $padrao_dst de $ORG/$repo)"
+  for c in "${MESCLA_NOVOS[@]}"; do printf '  +         %s: %s\n' "$repo" "$c"; done
+  for c in "${MESCLA_CONFLITOS[@]}"; do
+    pendente "$repo: $c existe em $ORG com outro conteúdo: não sobrescrito; $(dica "$c")"
+  done
+  for c in "${MESCLA_SUBMODULOS[@]}"; do
+    pendente "$repo: submódulo $c não é copiado: acrescente à mão se fizer falta"
+  done
+  if [ "$repo" = .github ]; then
+    pendente ".github já existia em $ORG: mantenha o .github fora de governanca.repositorios (lá o setup org deixaria o repo só com squash e poria o ruleset hermes-main, que exige o check Hermes CI); mesmo fora da lista, o setup org põe o ruleset hermes-org (PR obrigatório) e o environment hermes-governanca no .github: combine com os donos antes"
+  fi
+  if [ "${#MESCLA_NOVOS[@]}" -eq 0 ]; then
+    ok "$repo: nada a acrescentar"
+    return 0
+  fi
+  pr="$(ler "repos/$ORG/$repo/pulls?head=$ORG:$RAMO_ADOCAO&state=open" '.[0].html_url // ""')"
+  if [ -n "$pr" ]; then
+    ok "$repo: PR de adoção já aberto ($pr): revise e faça o merge; a branch não é reescrita"
+    return 0
+  fi
+  if [ "$APPLY" != true ]; then
+    printf '  faria     %s: PR %s → %s com %d arquivo(s) novo(s) (nada existente muda)\n' \
+      "$repo" "$RAMO_ADOCAO" "$padrao_dst" "${#MESCLA_NOVOS[@]}"
+    return 0
+  fi
+  if [ -n "$(g ls-remote --heads "$(url "$ORG" "$repo")" "refs/heads/$RAMO_ADOCAO" 2>/dev/null)" ]; then
+    erro "$repo: a branch $RAMO_ADOCAO já existe em $ORG/$repo sem PR aberto: abra o PR dela ou apague-a e rode de novo (nada foi sobrescrito)"
+    return 0
+  fi
+  for c in "${MESCLA_NOVOS[@]}"; do
+    mkdir -p "$destino/$(dirname "$c")"
+    cp -P --preserve=mode "$origem/$c" "$destino/$c"
+  done
+  git -C "$destino" switch -q -c "$RAMO_ADOCAO"
+  printf '%s\0' "${MESCLA_NOVOS[@]}" | git -C "$destino" add --pathspec-from-file=- --pathspec-file-nul
+  mapfile -t autor < <(autor_git)
+  git -C "$destino" -c user.name="${autor[0]}" -c user.email="${autor[1]}" \
+    commit -q -m "chore: adoção do Hermes na org $ORG"
+  if ! g -C "$destino" push -q origin "$RAMO_ADOCAO"; then
+    erro "$repo: push da branch $RAMO_ADOCAO"
+    return 0
+  fi
+  corpo="$TRABALHO/corpo-$repo.md"
+  {
+    printf 'Acrescenta os arquivos do Hermes que vêm de `%s/%s` (%s) e ainda não existem aqui, com as referências já trocadas para `%s` (callers, `engine.repo`, registry, versão do engine `%s`, overlays).\n\n' \
+      "$FROM" "$repo" "${PADRAO[$repo]}" "$ORG" "$ENGINE_REF"
+    printf '**Nada do que já existe neste repositório muda**: nenhum arquivo é alterado ou apagado, e branches, tags, branch padrão, Actions, configurações e Releases ficam como estão.\n\n'
+    printf '### Arquivos novos (%d)\n\n' "${#MESCLA_NOVOS[@]}"
+    lista_md "${MESCLA_NOVOS[@]}"
+    if [ "${#MESCLA_CONFLITOS[@]}" -gt 0 ]; then
+      printf '\n### Conflitos: já existem aqui com outro conteúdo (%d)\n\nNão foram sobrescritos. Una à mão, num PR à parte, o que o Hermes precisar:\n\n' "${#MESCLA_CONFLITOS[@]}"
+      for c in "${MESCLA_CONFLITOS[@]:0:300}"; do printf -- '- `%s`: %s\n' "$c" "$(dica "$c")"; done
+      [ "${#MESCLA_CONFLITOS[@]}" -le 300 ] || printf -- '- … e mais %d\n' "$((${#MESCLA_CONFLITOS[@]} - 300))"
+    fi
+    printf '\n%d arquivo(s) iguais já estavam aqui.\n' "$MESCLA_IGUAIS"
+    if [ "${#MESCLA_SUBMODULOS[@]}" -gt 0 ]; then
+      printf '\n### Submódulos (não copiados)\n\n'
+      lista_md "${MESCLA_SUBMODULOS[@]}"
+    fi
+    if [ "$repo" = .github ]; then
+      printf '\n### Antes do `hermes setup org`\n\nMesmo com o `.github` fora de `governanca.repositorios`, o `hermes setup org` põe aqui o ruleset `hermes-org` (PR obrigatório na branch padrão, sem force push nem apagar a branch), cria o environment `hermes-governanca` e grava `hermes-org.yml` e os callers `hermes-*` **direto na branch padrão** se ela ainda não estiver protegida (por PR, se estiver): rode o setup org só depois do merge deste PR. Pôr o `.github` em `governanca.repositorios` deixaria o repo só com squash e com o ruleset `hermes-main`, que exige o check `Hermes CI`: não faça sem o acordo dos donos.\n'
+    fi
+    printf '\nGerado por `scripts/migrar-repos.sh` (modo mesclar).\n'
+  } >"$corpo"
+  fazer "$repo: PR de adoção ($RAMO_ADOCAO → $padrao_dst)" gh pr create -R "$ORG/$repo" \
+    --base "$padrao_dst" --head "$RAMO_ADOCAO" --title "chore: adoção do Hermes na org $ORG" --body-file "$corpo"
+}
+
 for repo in "${REPOS[@]}"; do
   [ -n "${PADRAO[$repo]:-}" ] || continue
-  if existe "repos/$ORG/$repo"; then
-    ok "$ORG/$repo existe"
-  else
-    fazer "criar $ORG/$repo ($VISIBILIDADE, sem wiki, vazio)" gh api "orgs/$ORG/repos" \
-      -f name="$repo" -f visibility="$VISIBILIDADE" -F has_wiki=false -F auto_init=false
-  fi
-  if [ "$APPLY" = true ] && ! existe "repos/$ORG/$repo"; then
-    continue
-  fi
+  CLASSE[$repo]="$(classificar "$repo")"
+  case "${CLASSE[$repo]}" in
+    ausente)
+      info "$repo: ausente em $ORG: cria e copia"
+      fazer "criar $ORG/$repo ($VISIBILIDADE, sem wiki, vazio)" gh api "orgs/$ORG/repos" \
+        -f name="$repo" -f visibility="$VISIBILIDADE" -F has_wiki=false -F auto_init=false
+      if [ "$APPLY" = true ] && ! existe "repos/$ORG/$repo"; then
+        continue
+      fi ;;
+    vazio) ok "$repo: vazio em $ORG (sem commits): copia" ;;
+    copia-nossa) ok "$repo: copia-nossa em $ORG (só commits de $FROM): completa a cópia" ;;
+    existente)
+      aviso "$repo: existente em $ORG, com commits que não vieram de $FROM: modo mesclar (sem push de branches e tags, sem mexer na branch padrão, nas Actions, nas configurações nem nas Releases)"
+      mesclar "$repo"
+      continue ;;
+  esac
   copiar "$repo"
   releases "$repo"
 done
@@ -476,8 +765,16 @@ copiar_imagem() {
     fi
     return 0
   fi
-  if [ -n "$digest" ] && [ "$(digest_de "$destino@$digest" || true)" = "$digest" ]; then
+  local obtido
+  if [ -n "$digest" ] && [ "$(digest_de "$destino@$digest" || true)" = "$digest" ] \
+    && [ "$(digest_de "$destino:$etiqueta" || true)" = "$digest" ]; then
     ok "$rotulo: $destino@$digest já no registry novo"
+    return 0
+  fi
+  # Etiqueta que já existe no registry novo com outro conteúdo é de outra pessoa: nunca sobrescreve.
+  obtido="$(digest_de "$destino:$etiqueta" || true)"
+  if [ -n "$obtido" ] && [ "$obtido" != "$digest" ]; then
+    pendente "$rotulo: $destino:$etiqueta já existe no registry novo com outro digest ($obtido): não sobrescrito; use outra etiqueta e ajuste quem a usa"
     return 0
   fi
   if [ "$APPLY" != true ]; then
@@ -488,7 +785,6 @@ copiar_imagem() {
     erro "$rotulo: cópia de $origem falhou (login nos dois registries?)"
     return 0
   fi
-  local obtido
   obtido="$(digest_de "$destino:$etiqueta" || true)"
   if [ -n "$digest" ] && [ "$obtido" != "$digest" ]; then
     erro "$rotulo: digest mudou na cópia ($digest → ${obtido:-?}); não use $destino:$etiqueta"
@@ -552,23 +848,31 @@ for repo in "${REPOS[@]}"; do
       pendente "$repo: não recrie a variable HERMES_REGISTRY (na origem: $valor): desde o engine v0.44.0 a imagem já leva o nome do repositório e o registry vem do hermes-org.yml"
       continue
     fi
+    if [ "${CLASSE[$repo]:-}" = existente ] && existe "repos/$ORG/$repo/actions/variables/$v"; then
+      pendente "$repo: a variable $v já existe em $ORG/$repo: mantenha a de lá (na origem: ${valor//$FROM_L/$ORG_L}); só troque com o acordo dos donos"
+      continue
+    fi
     pendente "$repo: recrie a variable $v (na origem: ${valor//$FROM_L/$ORG_L})"
   done
   for v in $(ler "repos/$FROM/$repo/actions/secrets" '.secrets[].name'); do
+    if [ "${CLASSE[$repo]:-}" = existente ] && existe "repos/$ORG/$repo/actions/secrets/$v"; then
+      pendente "$repo: o secret $v já existe em $ORG/$repo: não grave por cima sem o acordo dos donos"
+      continue
+    fi
     pendente "$repo: recrie o secret $v (valor novo, nunca copiado)"
   done
 done
 
 # --- 7. referências à org antiga, versão do engine e overlays -------------------------------------
 titulo "7. Referências a $FROM, engine $ENGINE_REF e overlays"
-# Histórico fica como está: CHANGELOG, ADRs, candidatas, hotfixes. Os manifests do Kustomize são
-# tratados à parte (a base e o banco.yaml mantêm o nome antigo como chave, ADR 0039).
-EXCLUIR=(':!CHANGELOG.md' ':!docs/adr/**' ':!**/package-lock.json' ':!infra/kubernetes/kustomize/**'
-  ':!infra/releases/**' ':!.hermes/**')
 trocar() {
   local repo="$1"
-  local dir="$TRABALHO/$repo" branch="chore/migracao-org-$ORG_L" arquivos restantes
-  local fonte="$ORG" oldreg_re f id novo_app origem_f antes antiga n_overlays=0 n_pins=0
+  local dir="$TRABALHO/$repo" branch="chore/migracao-org-$ORG_L" restantes fonte="$ORG"
+  local autor=()
+  if [ "${CLASSE[$repo]:-}" = existente ]; then
+    info "$repo: modo mesclar: as referências vão no PR de adoção ($RAMO_ADOCAO), só nos arquivos novos; os arquivos que já eram do destino não são tocados"
+    return 0
+  fi
   if ! existe "repos/$ORG/$repo"; then
     [ "$APPLY" = true ] && { info "$repo: ainda não está em $ORG"; return 0; }
     fonte="$FROM"   # simulação: mostra as trocas a partir da origem
@@ -579,61 +883,13 @@ trocar() {
   fi
   rm -rf "$dir"
   g clone -q "$(url "$fonte" "$repo")" "$dir" 2>/dev/null || { erro "$repo: clone"; return 0; }
-
-  # 7a. org e registry.
-  mapfile -t arquivos < <(git -C "$dir" grep -l -I -i -F "$FROM" -- . "${EXCLUIR[@]}" || true)
-  oldreg_re="${OLDREG//./\\.}"
-  for f in "${arquivos[@]}"; do
-    [ -n "$f" ] || continue
-    # Repo (uses:, engine.repo, CODEOWNERS @org/time), aprovador org*time, registry e Pages.
-    sed -i -e "s#$oldreg_re#$NEWREG#g" -e "s#ghcr\.io/$FROM_L#$NEWREG#g" \
-      -e "s#$FROM_L\.github\.io#$ORG_L.github.io#g" \
-      -e "s#$FROM/#$ORG/#g" -e "s#@$FROM\b#@$ORG#g" -e "s#$FROM\*#$ORG*#g" "$dir/$f"
-  done
-
-  # 7b. versão do engine: uses + engine-ref dos callers, engine.ref do hermes.yml/hermes-org.yml
-  # e o uvx do Makefile (o engine não se fixa a si mesmo).
-  if [ "$repo" != hermes-engine ]; then
-    for f in "$dir"/.github/workflows/*.yml "$dir"/.github/workflows/*.yaml; do
-      [ -f "$f" ] || continue
-      grep -qiE "uses:[ \t]*[\"']?$ORG/hermes-engine/\.github/workflows/[^@ ]+@hermes/v" "$f" || continue
-      sed -i -E -e "s#(uses:[ \t]*[\"']?$ORG/hermes-engine/\.github/workflows/[^@[:space:]\"']+@)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#I" \
-        -e "s#^([ \t]*engine-ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" "$f"
-    done
-    for f in hermes.yml hermes-org.yml; do
-      [ -f "$dir/$f" ] || continue
-      sed -i -E -e "/^engine:/,/^[^ \t#]/ s#^([ \t]+ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" \
-        -e "/^engine:[ \t]*\{/ s#(ref:[ \t]*[\"']?)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#" "$dir/$f"
-    done
-    [ ! -f "$dir/Makefile" ] || sed -i -E "s#(/hermes-engine@)hermes/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?#\1$ENGINE_REF#g" "$dir/Makefile"
-    n_pins="$(git -C "$dir" diff --numstat -- .github/workflows hermes.yml hermes-org.yml Makefile | grep -c . || true)"
-  fi
-
-  # 7c. overlays: name fica (a chave da base), newName = <registry novo>/<repo>/<target>, mesmo
-  # digest; o hermes-origem.yaml registra a imagem nova (o cache confere imagem e digest).
-  for f in "$dir"/infra/kubernetes/kustomize/*/overlays/*/kustomization.yaml; do
-    [ -f "$f" ] || continue
-    id="$(basename "$(dirname "$(dirname "$(dirname "$f")")")")"
-    novo_app="$NEWREG/${repo,,}/$id"
-    antes="$(overlay listar "$id" "$novo_app" "$novo_app-banco" <"$f")"
-    overlay reescrever "$id" "$novo_app" "$novo_app-banco" <"$f" >"$f.novo"
-    if cmp -s "$f" "$f.novo"; then rm -f "$f.novo"; else mv "$f.novo" "$f"; n_overlays=$((n_overlays + 1)); fi
-    origem_f="$(dirname "$f")/hermes-origem.yaml"
-    [ -f "$origem_f" ] || continue
-    while IFS='|' read -r papel nome novo_nome _ nova; do
-      [ -n "$nova" ] && [ "$papel" != outro ] || continue
-      for antiga in "$nome" "$novo_nome"; do
-        [ -n "$antiga" ] && [ "$antiga" != "$nova" ] || continue
-        sed -i -E "s#^([ \t]*imagem:[ \t]*)${antiga//./\\.}([ \t]*(\#.*)?)\$#\1$nova\2#" "$origem_f"
-      done
-    done <<<"$antes"
-  done
+  substituir "$dir" "$repo"
 
   if git -C "$dir" diff --quiet; then
     ok "$repo: nada a trocar (referências, engine e overlays já no destino)"
     return 0
   fi
-  info "$repo: ${#arquivos[@]} arquivo(s) citavam $FROM; $n_pins arquivo(s) com a versão do engine; $n_overlays overlay(s) com newName"
+  info "$repo: $SUB_ARQUIVOS arquivo(s) citavam $FROM; $SUB_PINS arquivo(s) com a versão do engine; $SUB_OVERLAYS overlay(s) com newName"
   restantes="$(git -C "$dir" grep -n -I -i -F "$FROM" -- . "${EXCLUIR[@]}" || true)"
   if [ -n "$restantes" ]; then
     pendente "$repo: $(wc -l <<<"$restantes") linha(s) ainda citam $FROM (nome de exibição, texto): revise no PR"
@@ -646,7 +902,8 @@ trocar() {
   [ "$APPLY" = true ] || { printf '  faria     %s: PR com as trocas\n' "$repo"; return 0; }
   git -C "$dir" switch -q -c "$branch"
   git -C "$dir" add -u
-  git -C "$dir" -c user.name="$(gh api user --jq .login)" -c user.email="$(gh api user --jq '.id|tostring')+$(gh api user --jq .login)@users.noreply.github.com" \
+  mapfile -t autor < <(autor_git)
+  git -C "$dir" -c user.name="${autor[0]}" -c user.email="${autor[1]}" \
     commit -q -m "chore: referências da org $ORG"
   g -C "$dir" push -q -u origin "$branch" || { erro "$repo: push da branch"; return 0; }
   fazer "$repo: PR de referências" gh pr create -R "$ORG/$repo" --head "$branch" \
@@ -670,6 +927,19 @@ cat <<EOF
      precisa dele; os digests copiados não têm assinatura válida em $ORG).
   5. Argo CD: repoURL e registry para $ORG; a origem fica congelada até o passo 10 do roteiro.
 EOF
+MESCLADOS=()
+for repo in "${!CLASSE[@]}"; do [ "${CLASSE[$repo]}" != existente ] || MESCLADOS+=("$repo"); done
+if [ "${#MESCLADOS[@]}" -gt 0 ]; then
+  cat <<EOF
+  Repositórios que já existiam em $ORG (modo mesclar): ${MESCLADOS[*]}
+     - antes do passo 1: merge do PR de adoção ($RAMO_ADOCAO) de cada um e os conflitos unidos à
+       mão. Com o .github sem proteção, o setup org grava hermes-org.yml e os callers direto na
+       branch padrão (por cima do que tiver o mesmo nome);
+     - deixe-os fora de governanca.repositorios até os donos concordarem: lá o setup org troca as
+       opções de merge (só squash, apaga a branch no merge) e põe o ruleset hermes-main, que exige
+       o check Hermes CI.
+EOF
+fi
 
 titulo "Resumo"
 echo "  ${#REPOS[@]} repositório(s); engine $ENGINE_REF; registry $NEWREG"

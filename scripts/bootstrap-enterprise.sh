@@ -18,6 +18,12 @@
 #                           environment hermes-entrega)
 #   --governanca-client-id ID / --leitura-client-id ID / --entrega-client-id ID
 #                           client IDs das Apps (não são segredo), gravados como variables da org
+#   --sobrescrever          troca variable da org e environment hermes-governanca que já existem
+#                           com outro valor (sem ela: "existe (diferente: manter)" e pendência)
+#
+# Org que já está em uso: nada que já existe é sobrescrito sem --sobrescrever. Variable igual
+# mostra "existe (igual)"; diferente, "existe (diferente: manter)". Times que já existem nunca
+# mudam (nem com --sobrescrever); secrets nunca são gravados nem lidos.
 #
 # O que faz (idempotente: rodar de novo só mostra "ok"):
 #   1. confere o plano e as configurações da org (só lê);
@@ -40,6 +46,7 @@ APPLY=false
 ENGINE_REF=""
 RUNNER=""
 COPIAR_TIMES=false
+SOBRESCREVER=false
 SQUADS=()
 PRODUTOS=()
 declare -A CLIENT_IDS=()
@@ -54,7 +61,7 @@ PENDENTES=()
 ERROS=0
 
 uso() {
-  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
   exit "${1:-0}"
 }
 
@@ -67,6 +74,7 @@ while [ $# -gt 0 ]; do
     --runner) RUNNER="${2:-}"; shift 2 ;;
     --squad) SQUADS+=("${2:-}"); shift 2 ;;
     --copiar-times) COPIAR_TIMES=true; shift ;;
+    --sobrescrever) SOBRESCREVER=true; shift ;;
     --produto) PRODUTOS+=("${2:-}"); shift 2 ;;
     --governanca-client-id) CLIENT_IDS[HERMES_GOVERNANCA_CLIENT_ID]="${2:-}"; shift 2 ;;
     --leitura-client-id) CLIENT_IDS[HERMES_LEITURA_CLIENT_ID]="${2:-}"; shift 2 ;;
@@ -226,7 +234,16 @@ for linha in "${times[@]}"; do
   [ -z "${vistos[$slug]:-}" ] || continue
   vistos[$slug]=1
   if existe "orgs/$ORG/teams/$slug"; then
-    ok "time $slug"
+    # Time que já existe nunca muda (nem com --sobrescrever): membros, pai e descrição são da org.
+    atual="$(ler "orgs/$ORG/teams/$slug" '[.privacy, (.parent.slug // "")] | join("|")')"
+    if [ "$atual" = "$privacidade|$pai" ]; then
+      ok "time $slug existe (igual)"
+    else
+      aviso "time $slug existe (diferente: manter): privacidade|pai = ${atual:-?}; o Hermes criaria $privacidade|${pai:-sem pai}"
+    fi
+    case " ${TIMES_PLATAFORMA[*]} " in
+      *" $slug "*) pendente "time $slug já existia em $ORG: confira os membros antes do setup org (CODEOWNERS, quebra-vidro com bypass do hermes-main, dono das migrações)" ;;
+    esac
     continue
   fi
   args=(-X POST "orgs/$ORG/teams" -f "name=$slug" -f "privacy=$privacidade" -f "description=$descricao")
@@ -267,12 +284,19 @@ done
 mapfile -t nomes < <(printf '%s\n' "${!VARIAVEIS[@]}" | sort)
 for nome in "${nomes[@]}"; do
   valor="${VARIAVEIS[$nome]}"
+  if ! existe "orgs/$ORG/actions/variables/$nome"; then
+    fazer "criar $nome = $valor" gh variable set "$nome" --org "$ORG" --visibility all --body "$valor"
+    continue
+  fi
   atual="$(ler "orgs/$ORG/actions/variables/$nome" '.value')"
   if [ "$atual" = "$valor" ]; then
-    ok "$nome = $valor"
-  else
-    fazer "$nome = $valor${atual:+ (era $atual)}" \
+    ok "$nome existe (igual): $valor"
+  elif [ "$SOBRESCREVER" = true ]; then
+    fazer "$nome = $valor (era $atual; --sobrescrever)" \
       gh variable set "$nome" --org "$ORG" --visibility all --body "$valor"
+  else
+    aviso "$nome existe (diferente: manter): $atual (o Hermes usaria $valor)"
+    pendente "variable da org $nome = $atual, o Hermes usaria $valor: confirme com quem a criou e rode com --sobrescrever; o hermes setup org --apply grava o valor do hermes-org.yml"
   fi
 done
 for nome in HERMES_GOVERNANCA_CLIENT_ID HERMES_LEITURA_CLIENT_ID HERMES_ENTREGA_CLIENT_ID; do
@@ -283,7 +307,7 @@ for nome in HERMES_GOVERNANCA_CLIENT_ID HERMES_LEITURA_CLIENT_ID HERMES_ENTREGA_
   flag="--${flag,,}"
   flag="${flag//_/-}"
   if existe "orgs/$ORG/actions/variables/$nome"; then
-    ok "$nome (já existe)"
+    ok "$nome existe (mantido)"
   else
     pendente "variable $nome: client ID da App (rode de novo com $flag <ID>)"
   fi
@@ -328,21 +352,28 @@ if existe "repos/$GOV_REPO"; then
   padrao="${padrao:-main}"
   env_path="repos/$GOV_REPO/environments/hermes-governanca"
   corpo='{"wait_timer":0,"reviewers":null,"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+  manter_env=false
   if existe "$env_path"; then
     custom="$(ler "$env_path" '.deployment_branch_policy.custom_branch_policies // false')"
     revisores="$(ler "$env_path" '[.protection_rules[]? | select(.type == "required_reviewers" or .type == "wait_timer")] | length')"
     if [ "$custom" = "true" ] && [ "${revisores:-0}" = "0" ]; then
-      ok "environment hermes-governanca"
-    else
-      fazer "corrigir hermes-governanca (só branches listadas, sem revisores nem espera)" \
+      ok "environment hermes-governanca existe (igual)"
+    elif [ "$SOBRESCREVER" = true ]; then
+      fazer "corrigir hermes-governanca (só branches listadas, sem revisores nem espera; --sobrescrever)" \
         gh api -X PUT "$env_path" --input - <<<"$corpo"
+    else
+      manter_env=true
+      aviso "environment hermes-governanca existe (diferente: manter): branches listadas=$custom, revisores/espera=${revisores:-?}"
+      pendente "environment hermes-governanca do .github tem revisores, espera ou outra regra de branch: combine com os donos; o hermes setup org --apply troca do mesmo jeito (tira revisores e espera, apaga as outras regras de branch)"
     fi
   else
     fazer "criar hermes-governanca (só a $padrao, sem revisores nem espera)" \
       gh api -X PUT "$env_path" --input - <<<"$corpo"
   fi
   politicas="$(ler "$env_path/deployment-branch-policies?per_page=100" '[.branch_policies[].name] | join(",")')"
-  if [ ",$politicas," = ",$padrao," ]; then
+  if [ "$manter_env" = true ]; then
+    info "hermes-governanca: regras de branch mantidas (${politicas:-nenhuma})"
+  elif [ ",$politicas," = ",$padrao," ]; then
     ok "hermes-governanca aceita só $padrao"
   elif [[ ",$politicas," == *",$padrao,"* ]]; then
     aviso "hermes-governanca aceita também: $politicas (o setup org vai apagar as outras)"
@@ -359,7 +390,7 @@ titulo "6. Secrets (só os nomes; os valores nunca são lidos)"
 secret_org() {
   local nome="$1" papel="$2" como="$3"
   if existe "orgs/$ORG/actions/secrets/$nome"; then
-    ok "org: $nome"
+    ok "org: $nome existe (mantido; o valor não é lido)"
   else
     pendente "secret da org $nome ($papel): $como"
   fi
@@ -370,7 +401,7 @@ secret_env() {
     return
   fi
   if existe "repos/$ORG/$repo/environments/$env/secrets/$nome"; then
-    ok "$repo env $env: $nome"
+    ok "$repo env $env: $nome existe (mantido; o valor não é lido)"
   else
     pendente "$repo env $env: $nome ($como)"
   fi
@@ -381,7 +412,7 @@ secret_repo() {
     return
   fi
   if existe "repos/$ORG/$repo/actions/secrets/$nome"; then
-    ok "$repo: $nome"
+    ok "$repo: $nome existe (mantido; o valor não é lido)"
   else
     pendente "$repo: $nome ($como)"
   fi
