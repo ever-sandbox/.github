@@ -7,7 +7,9 @@ públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a o
 - Lista dos valores que mudam de org para org (nomes, URLs, registry, IDs): `MIGRACAO-INVENTARIO.md`
   (na pasta de trabalho, fora dos repositórios). Este roteiro diz **o que fazer e em que ordem**; o
   inventário diz **onde está cada valor**.
-- Script de apoio: `scripts/bootstrap-enterprise.sh` no repositório `.github` (simulação por padrão).
+- Scripts de apoio no repositório `.github` (os dois simulam por padrão; `--apply` executa):
+  `scripts/bootstrap-enterprise.sh` prepara a org (seções 1, 5 e 6) e `scripts/migrar-repos.sh`
+  leva os repositórios e abre os PRs de referências (seção 2).
 - Base: engine `hermes/v0.43.4`. Se uma versão nova sair antes da migração, use a mais nova.
 
 Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
@@ -138,7 +140,20 @@ perde (Releases) se recria a partir das tags.
 > No `--mirror` puro, o GitHub recusa `refs/pull/*` (somente leitura) e o push tem semântica de
 > force. Use o push explícito abaixo: só branches e tags, sem `+`, sem force.
 
-Para cada repositório que vai (D1), troque `R` e a visibilidade:
+**Com o script** (faz os passos abaixo em todos os repositórios, sem force, e confere os IDs de
+target e os overlays de prod sem digest):
+
+```bash
+scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA                       # simulação
+scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --apply               # cria e copia
+# depois do passo 6 (ruleset no lugar):
+scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --trocar-refs --apply # PR por repo
+```
+
+Sem `--repo`, leva os repositórios da plataforma; repita `--repo R` para escolher (canários e
+produtos). Variables e secrets do próprio repositório aparecem como pendência: recrie à mão.
+
+**À mão**, para cada repositório que vai (D1), troque `R` e a visibilidade:
 
 - [ ] Crie o repo vazio, sem README:
 
