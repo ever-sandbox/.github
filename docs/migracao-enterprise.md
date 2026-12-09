@@ -1,0 +1,566 @@
+# Migração do Hermes para a org Enterprise
+
+Roteiro para levar a plataforma Hermes da org sandbox de hoje (`ORG_ANTIGA`, plano Free, repositórios
+públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a org nova se chama
+`NOVA_ORG`; troque pelo nome real.
+
+- Lista dos valores que mudam de org para org (nomes, URLs, registry, IDs): `MIGRACAO-INVENTARIO.md`
+  (na pasta de trabalho, fora dos repositórios). Este roteiro diz **o que fazer e em que ordem**; o
+  inventário diz **onde está cada valor**.
+- Script de apoio: `scripts/bootstrap-enterprise.sh` no repositório `.github` (simulação por padrão).
+- Base: engine `hermes/v0.43.2`. Se uma versão nova sair antes da migração, use a mais nova.
+
+Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
+
+---
+
+## 0. Antes de começar: bloqueadores e decisões
+
+Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ignorados.
+
+- [ ] **B1. Engine privado e o `uvx` sem credencial (decisão).** Todos os jobs instalam o engine
+  com `uvx --from "git+https://github.com/<org>/hermes-engine@<sha>"`, **sem token**
+  (`ci.yml`, `promote.yml`, `rollback.yml`, `org-setup.yml`, `novo-repo.yml`, `quebra-vidro.yml`
+  e o `hermes-bump.yml` do `.github`). Com o `hermes-engine` privado ou interno, o clone anônimo
+  falha e todo job do Hermes cai. Escolha uma saída:
+  1. **Manter o `hermes-engine` público** na org nova (o código foi escrito para ser público:
+     sem identificador interno, guard de literais no CI). Exige que a política da Enterprise
+     permita repositório público nessa org. É a saída sem mudança de código.
+  2. **Mudança no engine**: antes do `uvx`, configurar credencial de leitura do engine
+     (por exemplo, token da App Hermes Leitura instalada também no `hermes-engine` com
+     Contents: read, via `git config url.<...>.insteadOf`). Precisa de uma versão nova do engine.
+  3. Publicar o engine como pacote Python num índice interno. Mudança maior.
+
+  Recomendação: (1) para migrar já; (2) como evolução, se a empresa proibir repo público.
+- [ ] **B2. "Exigir SHA completo" nas Actions (decisão).** Os callers usam a **tag**
+  (`uses: NOVA_ORG/hermes-engine/.github/workflows/ci.yml@hermes/vX.Y.Z`), de propósito: a
+  identidade da assinatura das imagens contém a tag (ADR 0027). Se a org ou a Enterprise ligar
+  "Require actions to be pinned to a full-length commit SHA", confirme que o workflow reutilizável
+  da própria org fica de fora; se não ficar, **não ligue** essa opção (a regra GOV-ACT-002 das
+  `hermes-politicas` já aceita reutilizável da própria org em tag protegida).
+- [ ] **D1. Quais repositórios vão (decisão).** Sugestão:
+
+  | Repositório | Vai? | Visibilidade na org nova |
+  |---|---|---|
+  | `hermes-engine` | sim | pública (B1) ou interna |
+  | `.github` | sim | **interna** (exige a App Leitura) |
+  | `hermes-portal` | sim | interna |
+  | `hermes-docs` | sim | interna (Pages privado) |
+  | `hermes-politicas` | sim | interna |
+  | `sandbox-single`, `tutorial-validacao` | sim, como canários do anel 0 | interna |
+  | `demo-varejo-loja`, `demo-teste-novo` | não (demonstração); recrie pelo portal se quiser | — |
+  | arquivados (`hermes`, `hermes-sandbox`, `org-governance`) | não | — |
+
+- [ ] **D2. Registry alcançável pelo cluster (decisão).** GHCR da org nova (`ghcr.io/nova_org`,
+  sempre minúsculo) ou um registry interno com espelho. Define `registry` no `hermes-org.yml`, a
+  variable `HERMES_REGISTRY` e o `imagePullSecret` do cluster.
+- [ ] **D3. Retorno do Argo CD (decisão, ADR 0031).** Aceitar "não confirmado"
+  (`implantacao.confirmar: false`) ou montar um relay/runner na rede que leia a API do Argo e
+  escreva os Deployments. Sem isso, a entrega promove adiante mesmo com o sync de dev falhando.
+- [ ] **D4. Primeiro commit do repositório criado pelo portal (decisão).** Hoje o `hermes novo`
+  cria o repo sem `auto_init`, grava um commit provisório e **move a `main` com force** para o commit
+  definitivo (sem pai). Se a Enterprise tiver ruleset de org que bloqueie force push em todos os
+  repositórios (inclusive os recém-criados), o engine cai no caminho alternativo: o commit
+  definitivo entra **por cima** do provisório (dois commits). Decida se isso basta ou se o
+  ruleset de org deve excluir repositórios sem histórico.
+- [ ] **D5. Nomes dos times e das Apps (decisão).** Nomes reais dos times (seção 4) e o prefixo das
+  Apps: o nome de uma App é único no GitHub inteiro, e "Hermes Governanca" pode já existir.
+
+---
+
+## 1. Pré-requisitos na org Enterprise
+
+Quem faz: owner da `NOVA_ORG` (e, para políticas da Enterprise, um admin da Enterprise).
+
+- [ ] **GHAS / Secret Protection e Code Security** liberados para a org (licença da Enterprise).
+  Settings → Code security → Configurations: aplique uma configuração com secret scanning,
+  **push protection**, Dependabot alerts e security updates **para repositórios novos e
+  existentes**. O `hermes setup org` liga secret scanning + push protection em cada repo governado
+  (GOV-SEC-001); com GHAS isso passa a valer também em repo privado.
+- [ ] **Actions → General (org)**:
+  - [ ] Actions habilitadas para todos os repositórios (ou para os selecionados da plataforma e
+    dos produtos).
+  - [ ] Ações permitidas: as da org + `actions/*`, `docker/*`, `astral-sh/setup-uv`,
+    `sigstore/cosign-installer`, `hashicorp/setup-terraform` (todas fixadas por SHA nos
+    workflows). Se a Enterprise usar lista fechada, inclua essas.
+  - [ ] **Workflow permissions: Read repository contents** (só leitura; os workflows pedem o que
+    precisam). "Allow GitHub Actions to create and approve pull requests" pode ficar **desligado**:
+    os PRs do Hermes são abertos pelas Apps.
+  - [ ] B2 resolvido (pinagem por SHA).
+- [ ] **Workflows reutilizáveis da própria org**: se o `hermes-engine` for privado/interno,
+  `hermes-engine` → Settings → Actions → General → Access → "Accessible from repositories in the
+  organization". O script faz isso (`PUT /repos/NOVA_ORG/hermes-engine/actions/permissions/access`).
+- [ ] **Runners**: `ubuntu-latest` hospedado serve. Com runner próprio, ele precisa de Docker
+  (o Dagger sobe contêineres), saída para `ghcr.io`, `registry.dagger.io`, PyPI e GitHub; ajuste
+  `runner` no `hermes-org.yml`.
+- [ ] **Packages (GHCR)**: Settings → Packages → permitir criar pacotes **privados e internos**
+  (público, só se B1 for a opção 1 e a hermes-liquibase também for pública).
+- [ ] **Visibilidade padrão interna**: Settings → Member privileges → criação de repositório só
+  privado/interno; membros sem criar repo público. O portal cria repos privados ou internos.
+- [ ] **Merge queue**: disponível em repo privado no Enterprise Cloud. O `hermes-org.yml` já pede
+  `fila_de_merge: true`; o `setup org` põe a regra no ruleset.
+- [ ] **Rulesets da org/Enterprise**: confira se já existe ruleset da Enterprise na branch padrão
+  (pode conflitar com o `hermes-main` do Hermes ou bloquear D4). O bypass do Hermes é só do time de
+  quebra-vidro.
+- [ ] **SSO/SAML**: se a org usa SAML, autorize o PAT/`gh` de quem roda os comandos
+  (`gh auth refresh -h github.com -s admin:org,repo,workflow` e "Configure SSO" no token).
+- [ ] **EMU?** Se a Enterprise usar *Enterprise Managed Users*, contas pessoais não entram e
+  **transferência de repositório de fora para dentro não é permitida** (reforça o passo 2 por
+  push).
+
+---
+
+## 2. Levar os repositórios
+
+### Transferência (`/transfer`) contra push dos refs
+
+| | Transferir (`gh api -X POST repos/ORG_ANTIGA/R/transfer -f new_owner=NOVA_ORG`) | Repo novo + push de branches e tags |
+|---|---|---|
+| Tags (`hermes/v*`) | vão | vão (push explícito de `refs/tags/*`) |
+| Issues, PRs, Releases, wiki | vão | **não** (Releases recriadas a partir das tags; issues e PRs ficam no sandbox) |
+| Secrets, variables, environments | não conte com eles (recrie) | não vão |
+| Pacotes do GHCR | **não vão** | **não vão** |
+| Redirecionamento de URL | sim (git e web) | não |
+| Funciona com EMU | **não** | sim |
+| Exige ser owner nas duas orgs | sim | não (só criar repo na nova) |
+| O sandbox continua de pé para rollback | **não** (o repo sai de lá) | **sim** |
+| Histórico de PR com logins do sandbox | vem junto | fica no sandbox |
+
+**Recomendação: repo novo + push dos refs.** Mantém o sandbox intacto como volta atrás, funciona com
+ou sem EMU, não arrasta issues/PRs de teste e deixa a visibilidade certa desde o início. O que se
+perde (Releases) se recria a partir das tags.
+
+> No `--mirror` puro, o GitHub recusa `refs/pull/*` (somente leitura) e o push tem semântica de
+> force. Use o push explícito abaixo: só branches e tags, sem `+`, sem force.
+
+Para cada repositório que vai (D1), troque `R` e a visibilidade:
+
+- [ ] Crie o repo vazio, sem README:
+
+  ```bash
+  gh repo create NOVA_ORG/R --internal --disable-wiki   # hermes-engine: --public se B1 = opção 1
+  ```
+
+- [ ] **Antes do push**, desligue Actions no repo novo (evita disparos de `push` na branch
+  padrão durante a cópia): `gh api -X PUT repos/NOVA_ORG/R/actions/permissions -F enabled=false`.
+- [ ] Copie branches e tags:
+
+  ```bash
+  git clone --bare https://github.com/ORG_ANTIGA/R.git R.git
+  cd R.git
+  git push https://github.com/NOVA_ORG/R.git 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+  ```
+
+- [ ] Confira que nada se perdeu:
+
+  ```bash
+  diff <(git ls-remote --tags https://github.com/ORG_ANTIGA/R.git | sort) \
+       <(git ls-remote --tags https://github.com/NOVA_ORG/R.git | sort) && echo "tags iguais"
+  ```
+
+- [ ] Default branch = `main`; religue Actions: `gh api -X PUT repos/NOVA_ORG/R/actions/permissions -F enabled=true`.
+- [ ] **Releases do engine** (só o `hermes-engine` tem Releases; elas não têm anexos). Recrie com o
+  mesmo texto; o `--verify-tag` garante que a tag já existe:
+
+  ```bash
+  for tag in $(gh release list -R ORG_ANTIGA/hermes-engine --limit 100 --json tagName --jq '.[].tagName' | tac); do
+    gh release view "$tag" -R ORG_ANTIGA/hermes-engine --json body --jq .body > /tmp/notas.md
+    gh release create "$tag" -R NOVA_ORG/hermes-engine --verify-tag --title "$tag" --notes-file /tmp/notas.md --latest=false
+  done
+  gh release edit hermes/v0.43.2 -R NOVA_ORG/hermes-engine --latest
+  ```
+
+  A data da Release conta como o dia da versão nos anéis: a recriada fica com a data de hoje,
+  o que só adianta o anel 0 (inofensivo).
+- [ ] Trocar as referências à org antiga (callers `uses:`, `engine.repo`, `registry`, CODEOWNERS,
+  `mkdocs.yml`, `imagem_base`, overlays do Kustomize). A lista completa está no
+  `MIGRACAO-INVENTARIO.md`; a seção 7 do script mostra o que sobrou em cada repo. Faça por PR em
+  cada repo, depois do passo 6 (com o ruleset já no lugar).
+- [ ] Marque os repos do sandbox como **somente leitura** só depois do passo 10 (não arquive antes:
+  são o rollback).
+
+### Pacotes (GHCR não migra)
+
+- [ ] **hermes-liquibase** (base das imagens de migração de banco). Push de várias tags de uma vez
+  não dispara workflow (o GitHub ignora o evento com mais de 3 tags), então publique à mão a partir
+  da tag:
+
+  ```bash
+  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.43.2
+  ```
+
+  Confira se saiu `ghcr.io/nova_org/hermes-liquibase:0.43.2` (além de `sha-<sha7>`). Se o
+  `workflow_dispatch` não gerar a etiqueta da versão, copie a etiqueta para o mesmo digest com
+  `crane tag ghcr.io/nova_org/hermes-liquibase@sha256:<digest> 0.43.2`.
+- [ ] Pacote `hermes-liquibase` → Package settings → **Manage Actions access**: dê leitura a cada
+  repositório com banco (ou visibilidade interna + acesso pelos repos). O cluster precisa de leitura
+  também (seção 9).
+- [ ] Imagens de produto (`<target>` e `<target>-banco`) **não se copiam**: a assinatura delas
+  aponta para o workflow do engine do sandbox e não vale na org nova. Cada produto faz um push novo
+  na `main` (build + assinatura na org nova) antes da primeira promoção.
+- [ ] Imagens de terceiros (Liquibase, Node, distroless, .NET) vêm de registries públicos fixadas
+  por digest; só mudam se a empresa exigir espelho (D2).
+- [ ] Portal: publique a imagem do portal no registry escolhido (`docker build` do `hermes-portal`).
+
+---
+
+## 3. GitHub Apps
+
+Três Apps, cada uma com o mínimo (ADR 0027; `src/hermes/domain/github_apps.py` é a fonte). O
+`hermes apps criar` monta o manifesto com estas permissões; não crie à mão se puder evitar.
+
+| App | Permissões (exatas, do código) | Instalar em | Chave | Client ID |
+|---|---|---|---|---|
+| **Governança** | Repositório: Actions **read**, Administration **write**, Contents **write**, Environments **read**, Metadata **read**, Pull requests **write**, Secrets **read**, Variables (actions_variables) **write**, Workflows **write**. Org: Variables (organization_actions_variables) **write**, Secrets (organization_secrets) **read** | `.github`, `hermes-engine` e todos os repos de `governanca.repositorios` | secret `HERMES_GOVERNANCA_CHAVE` **só** no environment `hermes-governanca` do `.github` | variable da org `HERMES_GOVERNANCA_CLIENT_ID` |
+| **Leitura** | Contents **read**, Metadata **read**, Org: Members **read** | só `.github` (+ `hermes-engine` se B1 = opção 2) | secret **da org** `HERMES_LEITURA_CHAVE` | variable da org `HERMES_LEITURA_CLIENT_ID` |
+| **Entrega** | Contents **write**, Pull requests **write**, Metadata **read**, Org: Members **read** | só repos de produto (**nunca** engine nem `.github`) | secret `HERMES_ENTREGA_CHAVE` no environment `hermes-entrega` de **cada** repo de produto | variable da org `HERMES_ENTREGA_CLIENT_ID` |
+
+Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
+`hermes-engine/docs/referencia/apps.md`.
+
+- [ ] Atualize o `hermes-org.yml` da org nova (seção 4) antes: o `hermes apps` lê dele a lista de
+  repositórios.
+- [ ] Crie (**manual**: o GitHub pede uma confirmação no navegador por App):
+
+  ```bash
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.2" \
+    hermes apps criar NOVA_ORG --config hermes-org.yml --prefixo "Hermes NOVA_ORG"
+  ```
+
+  As chaves ficam em `~/.hermes-apps/NOVA_ORG/` (0600) e nunca aparecem na tela.
+- [ ] Instale cada App **só nos repositórios selecionados** que o comando mostrar
+  (**manual**, uma confirmação por App).
+- [ ] `hermes apps conferir NOVA_ORG --config hermes-org.yml` → `✓ permissões e repositórios dos
+  Apps conferem`.
+- [ ] Guarde as chaves (o valor vai pela entrada padrão, nunca na linha de comando):
+
+  ```bash
+  gh secret set HERMES_GOVERNANCA_CHAVE --repo NOVA_ORG/.github --env hermes-governanca < ~/.hermes-apps/NOVA_ORG/governanca.pem
+  gh secret set HERMES_LEITURA_CHAVE --org NOVA_ORG --visibility all < ~/.hermes-apps/NOVA_ORG/leitura.pem
+  # depois do setup org criar o environment hermes-entrega em cada produto:
+  gh secret set HERMES_ENTREGA_CHAVE --repo NOVA_ORG/<produto> --env hermes-entrega < ~/.hermes-apps/NOVA_ORG/entrega.pem
+  ```
+
+  (Confira os nomes reais dos arquivos em `~/.hermes-apps/NOVA_ORG/`.)
+- [ ] Client IDs (não são segredo): rode o script com
+  `--governanca-client-id ... --leitura-client-id ... --entrega-client-id ...`.
+- [ ] **Nunca** ponha `HERMES_GOVERNANCA_CHAVE` ou `HERMES_ENTREGA_CHAVE` como secret da org ou do
+  repo: qualquer branch leria. O `setup org` e o script acusam a cópia.
+- [ ] Repositório criado pelo portal: a Governança cria o repo e ele entra na instalação dela.
+  Confirme no smoke test (seção 11); se não entrar, adicione-o à instalação e rode o `setup org`.
+
+### PAT de reserva e `permitir_pat`
+
+- Na org nova, **não crie o `HERMES_PAT`**. Comece com as Apps.
+- Publique `governanca.permitir_pat: false` no `hermes-org.yml` assim que o `hermes apps conferir`
+  passar: o engine passa a recusar qualquer token que não seja de instalação de App (`ghs_`).
+- Se precisar do PAT numa emergência: token fine-grained de uma conta de serviço, com validade
+  curta, só nos repos necessários, secret da org `HERMES_PAT`, `permitir_pat: true` por PR; depois
+  volte e revogue.
+
+---
+
+## 4. Times e `hermes-org.yml`
+
+### Times
+
+| Time | Para quê | Onde aparece |
+|---|---|---|
+| `plataforma-hermes` | donos da plataforma | CODEOWNERS de engine, docs, portal; sugestão para `administradores` |
+| `hermes-emergencia` | **quebra-vidro**: único bypass do ruleset `hermes-main`; cada uso abre issue de pós-morte | `governanca.quebra_vidro.time` |
+| `banco-de-dados` | dono das migrações (DB003) | CODEOWNERS dos repos com banco |
+| `<squad>` | o time do produto | CODEOWNERS, `hermes.yml` |
+| `<squad>-lead` | aprova promoção para produção | `aprovadores` no `hermes.yml` (`NOVA_ORG*<squad>-lead`) |
+| `<squad>-release-manager` | aceite de release/hotfix | `hermes.yml` |
+| (opcional) `<squad>-qa` | aceite da candidata | `hermes.yml` |
+
+- [ ] Crie com o script (`--squad <nome>` por squad; `--copiar-times` recria a estrutura do sandbox,
+  sem membros).
+- [ ] Adicione os membros (**manual**). Quebra-vidro: poucas pessoas, de plantão; tire quem criou
+  o time se não for do plantão (o GitHub o põe como maintainer).
+- [ ] Aprovador por time (`NOVA_ORG*time`) só funciona com a App Leitura.
+
+### `hermes-org.yml` (repo `.github` da org nova)
+
+| Campo | Valor na org nova |
+|---|---|
+| `engine.repo` | `NOVA_ORG/hermes-engine` |
+| `engine.ref` | `hermes/v0.43.2` (igual aos callers) |
+| `registry` | `ghcr.io/nova_org` (minúsculo) ou o registry interno (D2) |
+| `runner` | `ubuntu-latest` ou o label do runner próprio |
+| `aprovadores_padrao` | times, não pessoas: `[NOVA_ORG*plataforma-hermes]` |
+| `administradores` | `[NOVA_ORG*plataforma-hermes]` (veem Políticas no portal e dão `/aprovar` no pedido de repo) |
+| `governanca.repositorios` | `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` e os produtos que migraram |
+| `governanca.aprovacoes_minimas` | **1** ou mais (no sandbox era 0, porque havia uma pessoa só) |
+| `governanca.code_owners` | `true` |
+| `governanca.fila_de_merge` | `true` |
+| `governanca.modo_dev_no_repo` | `false` em produção (ou mantenha `true` com prazo curto) |
+| `governanca.permitir_pat` | `false` depois das Apps prontas |
+| `governanca.quebra_vidro.time` | `hermes-emergencia` |
+| `identidade.nome` | nome da plataforma na empresa |
+| `identidade.documentacao` | URL do Pages do `hermes-docs` na org nova |
+| `hermes.aneis` | seção 10 |
+| `implantacao.confirmar` | D3 |
+| `notificacoes.teams` | canal padrão, se houver Teams |
+
+- [ ] Workflows do `.github`: troque `ORG_ANTIGA/hermes-engine` por `NOVA_ORG/hermes-engine` nos
+  três callers (`hermes-governanca`, `hermes-novo-repo`, `hermes-org-simular`); o `hermes-bump`
+  não muda (lê as variables da org). Mesma tag no `uses:` e no `engine-ref`.
+
+---
+
+## 5. Secrets e variables
+
+Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, `.github`,
+`hermes-portal`, `hermes-docs` e `hermes-politicas`, e dos templates de caller do engine.
+
+### Variables
+
+| Nome | Nível | Para quê | Como obter / quem cria |
+|---|---|---|---|
+| `HERMES_ENGINE_REPO` | org | `NOVA_ORG/hermes-engine`; o `hermes-bump` instala o engine daqui | script ou `setup org` |
+| `HERMES_ENGINE_REF` | org | versão do engine do robô de bump | script (`--engine-ref`) ou `setup org` (do `engine.ref`) |
+| `HERMES_REGISTRY` | org (repo sobrescreve) | prefixo das imagens publicadas | script ou `setup org` (do `registry`) |
+| `HERMES_RUNNER` | org | `runs-on` de todos os jobs | script ou `setup org` (do `runner`) |
+| `HERMES_GOVERNANCA_CLIENT_ID` | org | emitir token da App Governança | página da App → Client ID |
+| `HERMES_LEITURA_CLIENT_ID` | org | emitir token da App Leitura | página da App → Client ID |
+| `HERMES_ENTREGA_CLIENT_ID` | org | emitir token da App Entrega | página da App → Client ID |
+| `HERMES_GOVERNANCA_AMBIENTE` | repo `.github` | liga o environment `hermes-governanca` no job | **só o `setup org`** (com chave e client ID no lugar) |
+| `HERMES_ENTREGA_AMBIENTE` | repo de produto | liga o environment `hermes-entrega` | **só o `setup org`** |
+| `HERMES_SEM_ORG` | repo | roda sem a política da org (só testes do engine) | **não crie** na org nova |
+
+### Secrets
+
+| Nome | Nível | Para quê | Como obter |
+|---|---|---|---|
+| `HERMES_GOVERNANCA_CHAVE` | environment `hermes-governanca` do `.github` | chave da App Governança (`setup org`, `hermes novo`, `hermes bump`) | `hermes apps criar` (`.pem`) |
+| `HERMES_LEITURA_CHAVE` | org (todos os repos) | chave da App Leitura; obrigatória com `.github` privado | `hermes apps criar` |
+| `HERMES_ENTREGA_CHAVE` | environment `hermes-entrega` de cada produto | chave da App Entrega (promoção, rollback, hotfix) | `hermes apps criar` |
+| `HERMES_TEAMS_WEBHOOK` | org | avisos no Teams (repassado como `teams-webhook`) | Workflows do Teams → URL do webhook |
+| `HERMES_TEAMS_CANAIS` | org | canais por repo/target (repassado como `teams-canais`) | JSON dos canais (ver docs do engine) |
+| `HERMES_FORBIDDEN_LITERALS` | repo `hermes-engine` e `hermes-portal` | guard de literais proibidos no CI | lista local, fora do repo (copie do sandbox à mão) |
+| `HERMES_PAT` | org | reserva; **não crie** (seção 3) | — |
+| `GITHUB_TOKEN` | automático | comentários, pacotes, Releases | — |
+
+- `hermes-docs` (Pages) e `hermes-politicas` (CI) não leem secret nem variable.
+- O portal não usa secrets do Actions; a configuração dele é a seção 8.
+
+---
+
+## 6. Rodar o bootstrap e o `hermes setup org`
+
+- [ ] Bootstrap em simulação e depois aplicado (precisa de `gh` como owner da `NOVA_ORG`):
+
+  ```bash
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.2 --squad <squad>
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.2 --squad <squad> --apply
+  ```
+
+  Ele cria times, variables da org, libera os workflows do engine e o environment
+  `hermes-governanca` (só a `main`, **sem revisores**), e lista os secrets que faltam. Rode de novo
+  quantas vezes quiser.
+- [ ] `setup org` em simulação, com o `hermes-org.yml` novo:
+
+  ```bash
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.2" \
+    hermes setup org NOVA_ORG --config hermes-org.yml
+  ```
+
+  Leia o plano: ruleset `hermes-main` em cada repo governado, ruleset `hermes-org` no `.github`,
+  ruleset das tags `hermes/v*` no engine (criar pode; mover e apagar, não), merge só por squash +
+  auto-merge, secret scanning + push protection, environments `dev`/`homolog`/`prod`,
+  `hermes-entrega` e `hermes-governanca`, variables da org.
+- [ ] Aplique: o mesmo comando com `--apply`. Rode **depois** do push dos refs (repo vazio é
+  pulado) e de novo depois de guardar as chaves (ele cria as variables `*_AMBIENTE`). Com o `.github`
+  já protegido, ele abre PR em vez de gravar: aceite o PR.
+- [ ] A partir daí, o workflow `hermes-governanca` do `.github` reaplica tudo todo dia e a cada
+  mudança no `hermes-org.yml`.
+
+### O que muda com o Enterprise
+
+- **Rulesets em repositório privado/interno**: no Free, o `setup org` pulava esses repos
+  ("repositório privado num plano sem rulesets"). Agora valem.
+- **Secret scanning + push protection** com GHAS em repo privado: o `setup org` liga; confira em
+  Security → Secret scanning de um repo.
+- **Environments com revisores obrigatórios**:
+  - `hermes-governanca` e `hermes-entrega` **não podem ter revisores nem espera**: a entrega é
+    automática, a proteção é a lista de branches, e o `setup org` remove revisores que alguém puser.
+  - A aprovação de produção do Hermes é o **PR de promoção** (quatro olhos, `aprovadores` do
+    `hermes.yml`), não o environment. Os environments `dev`/`homolog`/`prod` recebem os Deployments
+    do CD; revisor neles não segura o Hermes. Se a empresa quiser revisor em `prod` por norma, pode
+    pôr (não atrapalha), mas não conte com ele como controle.
+  - Onde revisor faz sentido: um environment para o `terraform apply` das `hermes-politicas`,
+    quando ele existir.
+
+---
+
+## 7. Políticas da org (`hermes-politicas`)
+
+- [ ] Gere o `terraform.tfvars.json` da org nova (`organizacao = "NOVA_ORG"`) e rode só `plan`.
+- [ ] Mantenha a regra dos 30 dias de `plan` antes do primeiro `apply`. Atenção à GOV-ACT-002
+  (SHA) e B2.
+- [ ] Catálogo real e `conformidade.json` com o nome da org ficam fora do repo (pasta local do
+  portal, `HERMES_PORTAL_POLICIES_DIR`).
+
+---
+
+## 8. Portal
+
+O portal **não pode** reaproveitar credencial do sandbox: o client secret do OAuth e o
+`HERMES_PORTAL_SESSION_SECRET` antigos foram expostos durante a revisão. **Tudo novo.**
+
+- [ ] Crie uma **GitHub App de login** na `NOVA_ORG` (preferida ao OAuth App; o token do usuário
+  vence em 8 h e vale a interseção entre a App e a pessoa):
+  - Callback URL: `https://<host-do-portal>/auth/callback`
+  - "Expire user authorization tokens": ligado; sem webhook.
+  - Permissões de repositório: **Actions: read & write** (dispara `hermes-promover`), **Issues:
+    read & write** (abre o pedido de repositório no `.github`), **Contents: read** (`hermes.yml`,
+    `hermes-org.yml`), **Pull requests: read**, **Deployments: read**, Metadata: read.
+    Org: **Members: read** (acesso por time). Confira com o README do portal antes de criar.
+  - Instale nos repositórios do portal (os governados + `.github`).
+- [ ] Gere segredos novos:
+
+  ```bash
+  openssl rand -base64 48   # HERMES_PORTAL_SESSION_SECRET (32+ caracteres)
+  ```
+
+  e um **client secret novo** na página da App. Não use `HERMES_PORTAL_SESSION_SECRET_PREVIOUS`
+  (o antigo vazou: todo mundo entra de novo).
+- [ ] **Revogue** o client secret e apague o OAuth App do sandbox (ou gere outro secret e descarte),
+  mesmo que o sandbox continue no ar.
+- [ ] Variáveis de ambiente do portal (produção):
+
+  | Variável | Valor |
+  |---|---|
+  | `HERMES_PORTAL_SOURCE` | `github` |
+  | `HERMES_PORTAL_ORG_REPO` | `NOVA_ORG/.github` |
+  | `HERMES_PORTAL_REPOS` | extras fora de `governanca.repositorios` (opcional) |
+  | `HERMES_PORTAL_ACCESS` | `NOVA_ORG` ou `NOVA_ORG*<time>` |
+  | `HERMES_PORTAL_OAUTH_CLIENT_ID` | client ID da App de login (novo) |
+  | `HERMES_PORTAL_OAUTH_CLIENT_SECRET` | client secret **novo** |
+  | `HERMES_PORTAL_SESSION_SECRET` | gerado agora |
+  | `HERMES_PORTAL_REQUIRE_GITHUB_APP` | `true` |
+  | `HERMES_PORTAL_TRUSTED_PROXIES` | número de proxies na frente (ex.: `1`) |
+  | `HERMES_PORTAL_TOKEN` | token de leitura de serviço (Members: read para `HERMES_PORTAL_ACCESS`), se usado |
+  | `HERMES_PORTAL_TEAMS_FILE` | só se a API de times não servir |
+  | `HERMES_PORTAL_DOCS_URL` | URL dos docs na org nova |
+  | `HERMES_PORTAL_POLICIES_ENABLED` / `HERMES_PORTAL_POLICIES_DIR` | área de Políticas (só admins), pasta local |
+  | `HERMES_BRAND_DIR` | pacote de marca (fora do repo) |
+
+  **Nunca** em produção: `HERMES_PORTAL_DEV_NO_AUTH`, `HERMES_PORTAL_DEV_ADMIN`,
+  `HERMES_PORTAL_DISPATCH_TOKEN`, `HERMES_PORTAL_DISPATCH_USES_READ_TOKEN`,
+  `HERMES_PORTAL_ALLOW_HTTP_LOCALHOST`, `HERMES_PORTAL_FIXTURES_DIR`.
+- [ ] Segredos do portal num cofre (Key Vault, Secrets Manager ou Secret do cluster), não em
+  arquivo no repositório.
+- [ ] TLS no proxy; encaminhar `Host` e `X-Forwarded-Proto`; apagar `X-Forwarded-For` vindo de fora.
+
+---
+
+## 9. Argo CD e cluster
+
+- [ ] **Repositórios**: cada Application/ApplicationSet troca `repoURL` de
+  `https://github.com/ORG_ANTIGA/<repo>.git` para `https://github.com/NOVA_ORG/<repo>.git`.
+  Com repos internos, o Argo precisa de credencial: GitHub App só leitura (Contents: read) ou deploy
+  key por repo, num `repo-creds` com prefixo `https://github.com/NOVA_ORG/`.
+- [ ] **Imagens**: overlays (`infra/kubernetes/kustomize/<target>/overlays/<env>`) trocam
+  `ghcr.io/ORG_ANTIGA/...` por `HERMES_REGISTRY` novo (nomes em `kustomization.yaml` e
+  `banco.yaml`). Faça no PR de troca de referências do produto (passo 2) e espere o primeiro build.
+- [ ] **imagePullSecret** em cada namespace de ambiente, com leitura no registry novo (GHCR:
+  token de conta de serviço com `read:packages`; GitHub App não serve para o GHCR).
+- [ ] D3: relay/runner para o retorno do Argo ou `implantacao.confirmar: false`.
+- [ ] Ensaio local: `examples/cluster-local/up.sh` aceita `HERMES_ORG=NOVA_ORG` e
+  `GHCR_TOKEN`/`REGISTRY`.
+
+---
+
+## 10. Anéis e o primeiro bump
+
+Proposta para o bloco `hermes` do `hermes-org.yml` da org nova:
+
+```yaml
+hermes:
+  aneis:
+    0: [".github", sandbox-single, tutorial-validacao]   # canários da plataforma
+    1: [<primeiro produto piloto>]
+  anel_padrao: 2        # todos os outros produtos
+  espera_dias_uteis: {1: 3, 2: 5}
+  automerge: false
+  segurar: false
+```
+
+- `.github` sempre no anel 0 (o `setup org` e a simulação precisam conhecer os campos novos).
+- `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` não recebem bump (não
+  chamam o engine por caller de produto).
+- [ ] Todos os repos começam na mesma versão (`hermes/v0.43.2`) porque vêm do sandbox já nela.
+- [ ] Primeiro bump: na próxima versão do engine, `gh workflow run hermes-bump.yml -R NOVA_ORG/.github -f dry-run=true`,
+  leia o plano e rode sem `dry-run`. Espera-se PR só no anel 0 no dia da Release.
+- [ ] Para segurar: issue no `.github` com a etiqueta `hermes-segurar-anel` (crie a etiqueta).
+
+---
+
+## 11. Smoke test depois da migração
+
+Rode na ordem; cada item depende do anterior.
+
+- [ ] `scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA` → resumo sem erro; só
+  pendências opcionais (Teams).
+- [ ] `hermes apps conferir NOVA_ORG --config hermes-org.yml` → tudo confere.
+- [ ] `hermes setup org NOVA_ORG --config hermes-org.yml` (simulação) → tudo `ok`, nada `pendente`.
+- [ ] Workflow `hermes-governanca` do `.github` (Run workflow) verde, usando a App (sem `⚠` de PAT
+  no resumo).
+- [ ] PR no `.github` mexendo no `hermes-org.yml` → check `simular` verde, comentário com o resultado.
+- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.43.2` é a
+  "latest".
+- [ ] Tag protegida: `git push --delete origin hermes/v0.43.2` no engine é **recusado**.
+- [ ] Push direto na `main` de um produto é **recusado** (ruleset `hermes-main`).
+- [ ] Commit com um segredo de teste (ex.: token falso no formato do GitHub) é barrado pelo
+  **push protection**.
+- [ ] `hermes-liquibase:0.43.2` existe em `ghcr.io/nova_org` e um repo com banco consegue puxá-la.
+- [ ] Num produto canário (`sandbox-single`): PR pequeno → `Hermes CI` verde → merge pela fila →
+  build publica `ghcr.io/nova_org/<target>` assinada → PR de promoção aberto pela **App Entrega**
+  (autor = App, sem `⚠`) → aprovação por outra pessoa → merge → Argo sincroniza `dev` → Deployment
+  aparece no repo.
+- [ ] Promoção até `prod` com o aceite (quatro olhos) e o Teams avisando, se configurado.
+- [ ] `hermes quebra-vidro`: um membro de `hermes-emergencia` faz push direto; abre a issue de
+  pós-morte.
+- [ ] **Portal**: login com a App nova; quem está fora de `HERMES_PORTAL_ACCESS` vê `/sem-acesso`;
+  repositórios aparecem; "Promover" dispara o workflow.
+- [ ] **Pedido de repositório pelo portal**: wizard "Criar single repo" → issue `hermes: criar
+  <nome>` no `.github` com o plano publicado pelo `hermes-novo-repo` → outra pessoa, admin, comenta
+  `/aprovar` → repo criado pela App Governança (privado/interno, push protection, squash) →
+  issue com a etiqueta `pronto` e fechada → PR de governança no `.github` (nome em
+  `governanca.repositorios`) → merge → `setup org` aplica o ruleset → primeiro PR no repo novo com
+  `Hermes CI` verde. Confira também que o repo novo entrou na instalação da App Governança.
+- [ ] Quem pediu **não** consegue aprovar o próprio pedido (resposta explicando os quatro olhos).
+
+---
+
+## 12. Rollback
+
+O sandbox continua intacto até o fim (por isso o push em vez da transferência).
+
+- **Antes de os produtos trocarem o Argo**: abandone a org nova; nada mudou para ninguém.
+- **Depois**: volte o `repoURL` e o registry do Argo para o sandbox (os overlays antigos continuam
+  na `main` do sandbox); o portal volta para a configuração antiga **com segredos novos** (o antigo
+  vazou de qualquer jeito).
+- Mudanças feitas na org nova que precisam voltar ao sandbox: `git push` dos commits para o
+  repo do sandbox, por PR.
+- Não apague nada no sandbox, não revogue as Apps novas e não arquive os repos antigos antes de
+  duas semanas de operação normal na org nova.
+- Depois do prazo: arquive os repos do sandbox, apague o `HERMES_PAT` de lá e revogue o PAT.
+
+---
+
+## 13. Decisões em aberto
+
+| # | Decisão | Onde |
+|---|---|---|
+| B1 | Engine público ou mudança para instalar com credencial | seção 0 |
+| B2 | Pinagem por SHA na org contra caller por tag | seção 0 |
+| D2 | Registry (GHCR ou interno + espelho) | seções 0, 9 |
+| D3 | Retorno do Argo antes de promover (relay) ou `confirmar: false` | seções 0, 9 |
+| D4 | Primeiro commit do repo novo: troca da `main` com force contra commit por cima (ou `auto_init`) | seção 0 |
+| D5 | Nomes reais dos times e prefixo das Apps | seções 3, 4 |
+| P2 | Itens P2 do portal (contraste, sublinhado de links, rótulos de região, "segurança silver", aviso das rotas antigas, busca) seguem abertos; não bloqueiam a migração | `REVISAO-PREMIUM.md` |
+| — | Conta de serviço dona das Apps e do token do GHCR do cluster | seções 3, 9 |
+| — | Ensaio ao vivo de `release/X.Y` e `terraform apply` (30 dias de plan) | `PENDENCIAS-ORG.md` |
