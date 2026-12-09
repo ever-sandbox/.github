@@ -12,7 +12,7 @@ públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a o
   leva os repositórios e abre os PRs de referências (seção 2). Nenhum dos dois sobrescreve o que
   a org de destino já tem (seção 2, *Org de destino que já tem repositórios*). Testes sem rede:
   `scripts/testes/migrar-repos.sh`.
-- Base: engine `hermes/v0.46.0` (`hermes setup org` não destrutivo). Se uma versão nova sair antes da migração, use a mais nova.
+- Base: engine `hermes/v0.46.3` (`hermes setup org` não destrutivo). Se uma versão nova sair antes da migração, use a mais nova.
 
 Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
 
@@ -64,15 +64,14 @@ Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ig
 - [ ] **D2. Registry alcançável pelo cluster (decisão).** GHCR da org nova (`ghcr.io/nova_org`,
   sempre minúsculo) ou um registry interno com espelho. Define `registry` no `hermes-org.yml`, a
   variable `HERMES_REGISTRY` e o `imagePullSecret` do cluster.
-- [ ] **D3. Retorno do Argo CD (decisão, ADR 0031).** Aceitar "não confirmado"
-  (`implantacao.confirmar: false`) ou montar um relay/runner na rede que leia a API do Argo e
-  escreva os Deployments. Sem isso, a entrega promove adiante mesmo com o sync de dev falhando.
-- [ ] **D4. Primeiro commit do repositório criado pelo portal (decisão).** Hoje o `hermes novo`
-  cria o repo sem `auto_init`, grava um commit provisório e **move a `main` com force** para o commit
-  definitivo (sem pai). Se a Enterprise tiver ruleset de org que bloqueie force push em todos os
-  repositórios (inclusive os recém-criados), o engine cai no caminho alternativo: o commit
-  definitivo entra **por cima** do provisório (dois commits). Decida se isso basta ou se o
-  ruleset de org deve excluir repositórios sem histórico.
+- [ ] **D3. Retorno do Argo CD (decisão, ADR 0031).** O CD posta os GitHub Deployments e o
+  `implantacao.confirmar: true` é ligado (passo a passo na seção 9). Caminho preferido: uma GitHub
+  App do CD com **Deployments: Read and write**; reserva: o relay com token (engine v0.46.3,
+  token de conta de serviço). Sem isso, fica `implantacao.confirmar: false` e a entrega promove
+  adiante mesmo com o sync de dev falhando.
+- [x] **D4. Primeiro commit do repositório criado pelo portal — resolvido no engine v0.46.1.** O
+  `hermes novo` cria o repo com `auto_init` e o conteúdo entra num commit normal por cima do
+  `Initial commit`, sem force push: funciona com ruleset de org que bloqueia force push.
 - [ ] **D5. Nomes dos times e das Apps (decisão).** Nomes reais dos times (seção 4) e o prefixo das
   Apps: o nome de uma App é único no GitHub inteiro, e "Hermes Governanca" pode já existir.
 
@@ -110,7 +109,7 @@ Quem faz: owner da `NOVA_ORG` (e, para políticas da Enterprise, um admin da Ent
 - [ ] **Merge queue**: disponível em repo privado no Enterprise Cloud. O `hermes-org.yml` já pede
   `fila_de_merge: true`; o `setup org` põe a regra no ruleset.
 - [ ] **Rulesets da org/Enterprise**: confira se já existe ruleset da Enterprise na branch padrão
-  (pode conflitar com o `hermes-main` do Hermes ou bloquear D4). O bypass do Hermes é só do time de
+  (pode conflitar com o `hermes-main` do Hermes). O bypass do Hermes é só do time de
   quebra-vidro.
 - [ ] **SSO/SAML**: se a org usa SAML, autorize o PAT/`gh` de quem roda os comandos
   (`gh auth refresh -h github.com -s admin:org,repo,workflow` e "Configure SSO" no token).
@@ -246,7 +245,7 @@ identidade nova.
     gh release view "$tag" -R ORG_ANTIGA/hermes-engine --json body --jq .body > /tmp/notas.md
     gh release create "$tag" -R NOVA_ORG/hermes-engine --verify-tag --title "$tag" --notes-file /tmp/notas.md --latest=false
   done
-  gh release edit hermes/v0.46.0 -R NOVA_ORG/hermes-engine --latest
+  gh release edit hermes/v0.46.3 -R NOVA_ORG/hermes-engine --latest
   ```
 
   A data da Release conta como o dia da versão nos anéis: a recriada fica com a data de hoje,
@@ -363,7 +362,7 @@ interativa: as opções de merge dos repositórios de `governanca.repositorios` 
   da tag:
 
   ```bash
-  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.46.0
+  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.46.3
   ```
 
   Confira se saiu `ghcr.io/nova_org/hermes-liquibase:0.43.2` (além de `sha-<sha7>`). Se o
@@ -405,7 +404,7 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 
   ```bash
   gh auth setup-git   # engine interno: o git usa o login do gh
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.0" \
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.3" \
     hermes apps criar NOVA_ORG --config hermes-org.yml --prefixo "Hermes NOVA_ORG"
   ```
 
@@ -467,7 +466,7 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 | Campo | Valor na org nova |
 |---|---|
 | `engine.repo` | `NOVA_ORG/hermes-engine` |
-| `engine.ref` | `hermes/v0.46.0` (igual aos callers) |
+| `engine.ref` | `hermes/v0.46.3` (igual aos callers) |
 | `registry` | `ghcr.io/nova_org` (minúsculo) ou o registry interno (D2) |
 | `runner` | `ubuntu-latest` ou o label do runner próprio |
 | `aprovadores_padrao` | times, não pessoas: `[NOVA_ORG*plataforma-hermes]` |
@@ -534,8 +533,8 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] Bootstrap em simulação e depois aplicado (precisa de `gh` como owner da `NOVA_ORG`):
 
   ```bash
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.0 --squad <squad>
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.0 --squad <squad> --apply
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.3 --squad <squad>
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.3 --squad <squad> --apply
   ```
 
   Ele cria times, variables da org, libera os workflows do engine e o environment
@@ -547,7 +546,7 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] `setup org` em simulação, com o `hermes-org.yml` novo:
 
   ```bash
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.0" \
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.3" \
     hermes setup org NOVA_ORG --config hermes-org.yml
   ```
 
@@ -661,7 +660,20 @@ O portal **não pode** reaproveitar credencial do sandbox: o client secret do OA
   o token do cluster precisa ler cada `<repositório>/<target>` (e `-banco`).
 - [ ] **imagePullSecret** em cada namespace de ambiente, com leitura no registry novo (GHCR:
   token de conta de serviço com `read:packages`; GitHub App não serve para o GHCR).
-- [ ] D3: relay/runner para o retorno do Argo ou `implantacao.confirmar: false`.
+- [ ] **D3: o CD avisa o Hermes (GitHub Deployments)** e liga a confirmação:
+  1. Crie a **GitHub App do CD** (separada das Apps do Hermes) com **Deployments: Read and write**,
+     instale nos repositórios de produto e configure o Argo CD Notifications (serviço `github`,
+     gatilhos de sucesso e falha, `environment` = `<ambiente>/<target>`, `requiredContexts: []`,
+     `autoMerge: false`). Reserva, sem App: o relay com token (`hermes-cd-relay`, engine
+     v0.46.3), com o token de uma conta de serviço guardado só num Secret do cluster.
+  2. Confira na aba **Deployments** de um repositório que uma promoção para dev aparece como
+     `dev/<target>` com o commit do merge.
+  3. Só então ligue `implantacao.confirmar: true` (no `hermes-org.yml` ou no `hermes.yml` de cada
+     repositório, num PR). Antes disso, toda promoção para com `DPL001`.
+  4. Repositórios que já existem **com banco (Liquibase)**: ponha `progressDeadlineSeconds: 300`
+     no `base/deployment.yaml` de cada target (o `hermes init`/`hermes novo` da v0.46.3 já geram
+     assim) ou `implantacao.prazo_minutos: 20`. Sem isso, a falha do rollout chega depois do prazo
+     e o `DPL001` sai como "não confirmada no prazo" em vez de "falhou".
 - [ ] Ensaio local: `examples/cluster-local/up.sh` aceita `HERMES_ORG=NOVA_ORG` e
   `GHCR_TOKEN`/`REGISTRY`.
 
@@ -685,7 +697,7 @@ hermes:
 - `.github` sempre no anel 0 (o `setup org` e a simulação precisam conhecer os campos novos).
 - `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` não recebem bump (não
   chamam o engine por caller de produto).
-- [ ] Todos os repos começam na mesma versão (`hermes/v0.46.0`): o PR de referências do
+- [ ] Todos os repos começam na mesma versão (`hermes/v0.46.3`): o PR de referências do
   `migrar-repos.sh` fixa a `--engine-ref` em cada um, mesmo nos que estavam numa versão antiga.
 - [ ] Primeiro bump: na próxima versão do engine, `gh workflow run hermes-bump.yml -R NOVA_ORG/.github -f dry-run=true`,
   leia o plano e rode sem `dry-run`. Espera-se PR só no anel 0 no dia da Release.
@@ -704,9 +716,9 @@ Rode na ordem; cada item depende do anterior.
 - [ ] Workflow `hermes-governanca` do `.github` (Run workflow) verde, usando a App (sem `⚠` de PAT
   no resumo).
 - [ ] PR no `.github` mexendo no `hermes-org.yml` → check `simular` verde, comentário com o resultado.
-- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.46.0` é a
+- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.46.3` é a
   "latest".
-- [ ] Tag protegida: `git push --delete origin hermes/v0.46.0` no engine é **recusado**.
+- [ ] Tag protegida: `git push --delete origin hermes/v0.46.3` no engine é **recusado**.
 - [ ] Push direto na `main` de um produto é **recusado** (ruleset `hermes-main`).
 - [ ] Commit com um segredo de teste (ex.: token falso no formato do GitHub) é barrado pelo
   **push protection**.
@@ -753,8 +765,8 @@ O sandbox continua intacto até o fim (por isso o push em vez da transferência)
 | B1 | Resolvido no engine v0.43.4 (engine interno com a App Leitura) | seção 0 |
 | B2 | Pinagem por SHA na org contra caller por tag | seção 0 |
 | D2 | Registry (GHCR ou interno + espelho) | seções 0, 9 |
-| D3 | Retorno do Argo antes de promover (relay) ou `confirmar: false` | seções 0, 9 |
-| D4 | Primeiro commit do repo novo: troca da `main` com force contra commit por cima (ou `auto_init`) | seção 0 |
+| D3 | Retorno do Argo antes de promover: App do CD (preferida) ou relay com token, e `confirmar: true`; ou `confirmar: false` | seções 0, 9 |
+| D4 | Resolvido no engine v0.46.1 (`auto_init`, sem force) | seção 0 |
 | D5 | Nomes reais dos times e prefixo das Apps | seções 3, 4 |
 | P2 | Itens P2 do portal (contraste, sublinhado de links, rótulos de região, "segurança silver", aviso das rotas antigas, busca) seguem abertos; não bloqueiam a migração | `REVISAO-PREMIUM.md` |
 | — | Conta de serviço dona das Apps e do token do GHCR do cluster | seções 3, 9 |
