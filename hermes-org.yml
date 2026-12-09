@@ -19,7 +19,22 @@ governanca:
   code_owners: false
   fila_de_merge: true  # ADR 0018: reavalia o PR contra a main atual
   modo_dev_no_repo: true  # ADR 0022: repos podem ligar o próprio modo desenvolvimento
+  # ADR 0036, §6: o time hermes-emergencia é o único bypass do ruleset hermes-main. Cada commit
+  # que entra sem o Hermes CI verde abre uma issue de pós-morte (caller hermes-quebra-vidro).
+  quebra_vidro:
+    time: hermes-emergencia
 # Como o Hermes se apresenta nos PRs e comentários desta org (ADR 0017 do engine).
 identidade:
   nome: Ever Sandbox
   documentacao: https://ever-sandbox.github.io/hermes-docs/
+# Saída em anéis do engine (ADR 0036, §4): o workflow hermes-bump abre o PR de bump em cada
+# repositório quando o anel dele chega. Anel 0 no dia da Release; os demais esperam os dias úteis
+# depois do anel anterior. Para segurar a saída: issue aberta com a etiqueta hermes-segurar-anel.
+hermes:
+  aneis:
+    # O .github recebe primeiro: o setup org e a simulação precisam conhecer os campos novos.
+    0: [".github", sandbox-single, tutorial-validacao]
+  anel_padrao: 2   # demo-varejo-loja e quem mais passar a usar o Hermes
+  espera_dias_uteis: {1: 3, 2: 5}
+  automerge: false   # o merge do PR de bump é do time
+  segurar: false
