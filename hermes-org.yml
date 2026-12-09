@@ -3,7 +3,7 @@
 version: 1
 engine:
   repo: ever-sandbox/hermes-engine
-  ref: hermes/v0.42.0
+  ref: hermes/v0.46.3
 registry: ghcr.io/ever-sandbox
 runner: ubuntu-latest
 aprovadores_padrao: [rosthansilva, rosthan-linux]  # trocar pelo time quando a App Leitura existir
