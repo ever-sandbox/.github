@@ -115,6 +115,33 @@ Quem faz: owner da `NOVA_ORG` (e, para políticas da Enterprise, um admin da Ent
   **transferência de repositório de fora para dentro não é permitida** (reforça o passo 2 por
   push).
 
+### Runners no AKS
+
+Para os jobs do Hermes rodarem nos runners auto-hospedados do AKS (Actions Runner Controller,
+*runner scale sets*). Referência completa, com `values.yaml` de exemplo, egress e imagens:
+`docs/referencia/runners.md` do `hermes-engine` (v0.45.1 em diante).
+
+- [ ] **Modo do scale set**: `containerMode: dind` (o Dagger sobe o engine no sidecar) **ou** um
+  engine do Dagger compartilhado no cluster (cache persistente) com a variável de org
+  `HERMES_DAGGER_HOST` (ex.: `tcp://dagger-engine.dagger.svc.cluster.local:8080`), na mesma
+  versão do Dagger do engine (hoje `0.21.9`). O modo `kubernetes` do ARC **não serve**.
+- [ ] **Imagem do runner**: `git` e `bash` (e o CLI `docker` no modo dind); a
+  `ghcr.io/actions/actions-runner` já tem. O `uv` vem do `setup-uv`. Runners efêmeros servem.
+- [ ] **Runner group**: acesso aos repositórios de produto, ao `.github` e ao `hermes-engine`. Se
+  o grupo restringir workflows, libere os reutilizáveis do engine
+  (`NOVA_ORG/hermes-engine/.github/workflows/*@refs/tags/hermes/*`) e os workflows do `.github`.
+- [ ] **`runner:` no `hermes-org.yml`** = nome do scale set. O `hermes setup org` grava a
+  variável de org `HERMES_RUNNER`, que todos os jobs do Hermes usam no `runs-on`. O bootstrap
+  também aceita `--runner <nome>` (grava `HERMES_RUNNER`; só simula sem `--apply`).
+- [ ] **Exceções**: um repositório pode criar a variável `HERMES_RUNNER` própria (a do repo
+  sobrescreve a da org). `HERMES_RUNNER_LEVE` (opcional) manda os jobs leves (Relatório,
+  Comentário, Hermes CI) para outro runner. Não há runner por target.
+- [ ] **Egress** do runner (ou do engine do Dagger): GitHub, `ghcr.io`/registry da org, PyPI e
+  astral, `dl.dagger.io`/`registry.dagger.io`, Docker Hub, `mcr.microsoft.com`,
+  `registry.k8s.io`, `gcr.io`/`mirror.gcr.io`, `semgrep.dev`, Sigstore e os repositórios de
+  pacotes dos produtos (ou espelhos internos).
+- [ ] **Teste**: um PR num repositório piloto; todos os jobs devem pegar o runner do AKS.
+
 ---
 
 ## 2. Levar os repositórios
