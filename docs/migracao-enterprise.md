@@ -12,7 +12,7 @@ públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a o
   leva os repositórios e abre os PRs de referências (seção 2). Nenhum dos dois sobrescreve o que
   a org de destino já tem (seção 2, *Org de destino que já tem repositórios*). Testes sem rede:
   `scripts/testes/migrar-repos.sh`.
-- Base: engine `hermes/v0.45.0`. Se uma versão nova sair antes da migração, use a mais nova.
+- Base: engine `hermes/v0.46.0` (`hermes setup org` não destrutivo). Se uma versão nova sair antes da migração, use a mais nova.
 
 Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
 
@@ -246,7 +246,7 @@ identidade nova.
     gh release view "$tag" -R ORG_ANTIGA/hermes-engine --json body --jq .body > /tmp/notas.md
     gh release create "$tag" -R NOVA_ORG/hermes-engine --verify-tag --title "$tag" --notes-file /tmp/notas.md --latest=false
   done
-  gh release edit hermes/v0.45.0 -R NOVA_ORG/hermes-engine --latest
+  gh release edit hermes/v0.46.0 -R NOVA_ORG/hermes-engine --latest
   ```
 
   A data da Release conta como o dia da versão nos anéis: a recriada fica com a data de hoje,
@@ -312,42 +312,49 @@ outros repositórios com o mesmo nome dos nossos. **Nada disso pode ser apagado 
   um commit que a origem não tem: rodar o script de novo mostra esse repositório como `existente`,
   e o modo mesclar não acha nada a fazer. É esperado.
 
-**`.github` que já existia: o que o `hermes setup org` faz nele** (engine v0.45; o workflow
-`hermes-governanca` reaplica todo dia e a cada mudança no `hermes-org.yml`, então mudança manual
-nestes pontos volta no dia seguinte):
+**`.github` que já existia: o que o `hermes setup org` faz nele** (engine **v0.46.0** ou mais
+novo: não apaga nem sobrescreve o que não criou; o workflow `hermes-governanca` reaplica todo dia e
+a cada mudança no `hermes-org.yml`). Rode sempre a simulação antes (`hermes setup org NOVA_ORG
+--config hermes-org.yml`, sem `--apply`): cada escrita aparece com o antes → depois, e o mesmo vai
+para o resumo do job `hermes-governanca`.
 
-| O que o `hermes setup org --apply` faz | Onde | Risco numa org em uso |
+| O que o `hermes setup org --apply` faz | Onde | Numa org em uso (v0.46.0) |
 |---|---|---|
-| Grava `hermes-org.yml`, `.github/workflows/hermes-governanca.yml` e `hermes-novo-repo.yml` | `.github` | Com a branch padrão **sem proteção**, grava **direto** nela e **sobrescreve** arquivo com o mesmo caminho. Com proteção, abre o PR `hermes/governanca` (e reescreve essa branch se ela já existir) |
-| Ruleset `hermes-org`: PR obrigatório com `aprovacoes_minimas`, code owners (com `code_owners: true`), sem force push, sem apagar a branch, histórico linear | `.github`, **sempre** (mesmo fora de `governanca.repositorios`) | Push direto na branch padrão do `.github` deixa de funcionar; com `code_owners: true`, o `CODEOWNERS` deles passa a exigir aprovação. Ruleset com o mesmo nome é substituído; os outros não são tocados |
-| Environment `hermes-governanca`: tira revisores e espera e **apaga** as regras de branch e de tag que não sejam a branch padrão | `.github` | Só esse environment (nome do Hermes) |
+| Propõe `hermes-org.yml`, `.github/workflows/hermes-governanca.yml` e `hermes-novo-repo.yml` | `.github` | **Sempre por PR**, nunca direto na branch padrão (só um `.github` vazio recebe direto). Arquivo no mesmo caminho que **não foi gerado pelo Hermes** (workflow sem `# Gerado por hermes setup org` na 1ª linha; `hermes-org.yml` inválido) **não é tocado**: vira `pendente`, "mescle à mão". A branch `hermes/governanca` nunca é forçada: PR com commit de outra pessoa não é tocado e o Hermes abre outro em `hermes/governanca-<sha7>` |
+| Ruleset `hermes-org`: PR obrigatório com `aprovacoes_minimas`, code owners (com `code_owners: true`), sem force push, sem apagar a branch, histórico linear | `.github` | **Opcional**: `governanca.ruleset_org: false` deixa a proteção do `.github` com a org (padrão `true`). Ruleset de outro nome nunca é tocado |
+| Environment `hermes-governanca`: só as branches listadas | `.github` | Revisores e espera que já existam **ficam** (o plano avisa: travam a automação; um admin os tira). Só apaga regra de branch que o Hermes cria (branch padrão, `release/*`, `release/*/*`); as outras (e as de tag) ficam e viram `pendente` |
 | Etiquetas do pedido de repositório | `.github` | Só cria as que faltam |
-| Variables da org `HERMES_ENGINE_REPO`, `HERMES_ENGINE_REF`, `HERMES_REGISTRY`, `HERMES_RUNNER` | org | **Sobrescreve** com o valor do `hermes-org.yml` (o bootstrap mantém; o setup org, não) |
-| Variables `HERMES_GOVERNANCA_AMBIENTE` e `HERMES_ENTREGA_AMBIENTE` | repositório | Sobrescreve (nomes do Hermes) |
-| Opções de merge: só squash (sem merge commit nem rebase), apagar a branch no merge, auto-merge, título e corpo do PR no squash | cada repo de `governanca.repositorios` | **Sobrescreve as configurações do repositório** |
-| Ruleset `hermes-main` com o check obrigatório `Hermes CI` (e fila de merge); ruleset das linhas `release/**`, se ligadas | idem | Repositório sem o CI do Hermes não faz mais merge. Mesmo nome: substituído |
+| Variables da org `HERMES_ENGINE_REPO`, `HERMES_ENGINE_REF`, `HERMES_REGISTRY`, `HERMES_RUNNER` | org | Converge para o `hermes-org.yml` (é a fonte dos nomes `HERMES_*`), mostrando o valor antigo → novo |
+| Variables `HERMES_GOVERNANCA_AMBIENTE` e `HERMES_ENTREGA_AMBIENTE` | repositório | Converge (nomes do Hermes), com antigo → novo |
+| Opções de merge: só squash (sem merge commit nem rebase), apagar a branch no merge, auto-merge, título e corpo do PR no squash | cada repo de `governanca.repositorios` (opt-in) | **Sobrescreve as configurações do repositório**; o plano mostra cada opção antiga → nova |
+| Ruleset `hermes-main` com o check obrigatório `Hermes CI` (e fila de merge); ruleset das linhas `release/**`, se ligadas | idem | Repositório sem o CI do Hermes não faz mais merge. Mesmo nome: substituído (o plano diz os campos divergentes) |
 | Secret scanning + push protection | idem | Liga (licença GHAS em repositório privado) |
-| Environments do ciclo (`dev`, `homolog`, `prod`); `hermes-entrega` | idem | Os do ciclo só são criados se faltam; o `hermes-entrega` é corrigido como o `hermes-governanca` |
+| Environments do ciclo (`dev`, `homolog`, `prod`); `hermes-entrega` | idem | Os do ciclo só são criados se faltam; o `hermes-entrega` segue a regra do `hermes-governanca` (revisores e regras alheias ficam) |
 | Ruleset `hermes-tags` | `hermes-engine` | Só as tags `hermes/v*` |
 
 Por isso, numa org em uso:
 
+- [ ] Use o engine **v0.46.0 ou mais novo** no `hermes-org.yml` (`engine.ref`) e no comando.
 - [ ] **Não ponha o `.github`** (nem outro repositório `existente`) em `governanca.repositorios`
   sem o acordo dos donos: ficaria só com squash e com o `hermes-main`, que exige o `Hermes CI`.
-- [ ] Rode o `hermes setup org --apply` só **depois do merge do PR de adoção** do `.github`: o
-  `hermes-org.yml` e os callers já estão lá, e ele não grava nada direto.
-- [ ] Combine com os donos do `.github` o ruleset `hermes-org` (PR obrigatório) e, com
-  `code_owners: true`, o efeito do `CODEOWNERS` deles.
+- [ ] Rode o `hermes setup org --apply` depois do merge do PR de adoção do `.github`; os
+  `pendente` "mescle à mão" dizem o que unir com os donos.
+- [ ] Decida com os donos do `.github` o ruleset `hermes-org`: se a org já protege a branch, use
+  `governanca.ruleset_org: false`. Com `code_owners: true`, combine o efeito do `CODEOWNERS` deles.
+- [ ] Revisores ou espera nos environments `hermes-governanca`/`hermes-entrega` travam a
+  automação: um admin precisa removê-los (o Hermes só avisa).
 - [ ] Times com o mesmo nome dos do Hermes (`plataforma-hermes`, `hermes-emergencia`,
   `banco-de-dados`) que já existiam: confira os membros. Quem está no `hermes-emergencia` ganha o
   bypass do `hermes-main`.
 - [ ] Variable da org com o mesmo nome e outro valor: o bootstrap mantém a de lá e lista; o
-  `setup org` grava a do `hermes-org.yml`. Decida antes qual vale.
+  `setup org` converge para a do `hermes-org.yml` e mostra o antigo → novo na simulação. Decida
+  antes qual vale.
 
-Pendências no engine (o comando ainda não protege tudo isso sozinho): sempre propor por PR (nunca
-gravar direto) arquivo do `.github` que não foi gerado pelo Hermes; opção para não aplicar o
-ruleset `hermes-org`; não apagar regras de branch do environment que o Hermes não criou; pedir
-confirmação antes de trocar variable da org e opções de merge que já tinham outro valor.
+Resolvido no engine v0.46.0 (antes eram pendências): arquivo do `.github` sempre por PR e nunca
+por cima de arquivo que o Hermes não gerou; branch do PR nunca forçada; ruleset `hermes-org`
+opcional; regras de branch e de tag e revisores dos environments que o Hermes não criou mantidos;
+antes → depois de cada escrita na simulação e no resumo da governança. Continua sem confirmação
+interativa: as opções de merge dos repositórios de `governanca.repositorios` (opt-in) convergem.
 
 ### Pacotes (GHCR não migra)
 
@@ -356,7 +363,7 @@ confirmação antes de trocar variable da org e opções de merge que já tinham
   da tag:
 
   ```bash
-  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.45.0
+  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.46.0
   ```
 
   Confira se saiu `ghcr.io/nova_org/hermes-liquibase:0.43.2` (além de `sha-<sha7>`). Se o
@@ -398,7 +405,7 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 
   ```bash
   gh auth setup-git   # engine interno: o git usa o login do gh
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.45.0" \
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.0" \
     hermes apps criar NOVA_ORG --config hermes-org.yml --prefixo "Hermes NOVA_ORG"
   ```
 
@@ -460,7 +467,7 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 | Campo | Valor na org nova |
 |---|---|
 | `engine.repo` | `NOVA_ORG/hermes-engine` |
-| `engine.ref` | `hermes/v0.45.0` (igual aos callers) |
+| `engine.ref` | `hermes/v0.46.0` (igual aos callers) |
 | `registry` | `ghcr.io/nova_org` (minúsculo) ou o registry interno (D2) |
 | `runner` | `ubuntu-latest` ou o label do runner próprio |
 | `aprovadores_padrao` | times, não pessoas: `[NOVA_ORG*plataforma-hermes]` |
@@ -527,8 +534,8 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] Bootstrap em simulação e depois aplicado (precisa de `gh` como owner da `NOVA_ORG`):
 
   ```bash
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.45.0 --squad <squad>
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.45.0 --squad <squad> --apply
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.0 --squad <squad>
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.46.0 --squad <squad> --apply
   ```
 
   Ele cria times, variables da org, libera os workflows do engine e o environment
@@ -540,7 +547,7 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] `setup org` em simulação, com o `hermes-org.yml` novo:
 
   ```bash
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.45.0" \
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.46.0" \
     hermes setup org NOVA_ORG --config hermes-org.yml
   ```
 
@@ -678,7 +685,7 @@ hermes:
 - `.github` sempre no anel 0 (o `setup org` e a simulação precisam conhecer os campos novos).
 - `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` não recebem bump (não
   chamam o engine por caller de produto).
-- [ ] Todos os repos começam na mesma versão (`hermes/v0.45.0`): o PR de referências do
+- [ ] Todos os repos começam na mesma versão (`hermes/v0.46.0`): o PR de referências do
   `migrar-repos.sh` fixa a `--engine-ref` em cada um, mesmo nos que estavam numa versão antiga.
 - [ ] Primeiro bump: na próxima versão do engine, `gh workflow run hermes-bump.yml -R NOVA_ORG/.github -f dry-run=true`,
   leia o plano e rode sem `dry-run`. Espera-se PR só no anel 0 no dia da Release.
@@ -697,9 +704,9 @@ Rode na ordem; cada item depende do anterior.
 - [ ] Workflow `hermes-governanca` do `.github` (Run workflow) verde, usando a App (sem `⚠` de PAT
   no resumo).
 - [ ] PR no `.github` mexendo no `hermes-org.yml` → check `simular` verde, comentário com o resultado.
-- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.45.0` é a
+- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.46.0` é a
   "latest".
-- [ ] Tag protegida: `git push --delete origin hermes/v0.45.0` no engine é **recusado**.
+- [ ] Tag protegida: `git push --delete origin hermes/v0.46.0` no engine é **recusado**.
 - [ ] Push direto na `main` de um produto é **recusado** (ruleset `hermes-main`).
 - [ ] Commit com um segredo de teste (ex.: token falso no formato do GitHub) é barrado pelo
   **push protection**.
