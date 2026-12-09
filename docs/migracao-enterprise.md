@@ -18,20 +18,25 @@ Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(ma
 
 Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ignorados.
 
-- [ ] **B1. Engine privado e o `uvx` sem credencial (decisão).** Todos os jobs instalam o engine
-  com `uvx --from "git+https://github.com/<org>/hermes-engine@<sha>"`, **sem token**
-  (`ci.yml`, `promote.yml`, `rollback.yml`, `org-setup.yml`, `novo-repo.yml`, `quebra-vidro.yml`
-  e o `hermes-bump.yml` do `.github`). Com o `hermes-engine` privado ou interno, o clone anônimo
-  falha e todo job do Hermes cai. Escolha uma saída:
-  1. **Manter o `hermes-engine` público** na org nova (o código foi escrito para ser público:
-     sem identificador interno, guard de literais no CI). Exige que a política da Enterprise
-     permita repositório público nessa org. É a saída sem mudança de código.
-  2. **Mudança no engine**: antes do `uvx`, configurar credencial de leitura do engine
-     (por exemplo, token da App Hermes Leitura instalada também no `hermes-engine` com
-     Contents: read, via `git config url.<...>.insteadOf`). Precisa de uma versão nova do engine.
-  3. Publicar o engine como pacote Python num índice interno. Mudança maior.
+- [x] **B1. Engine privado ou interno — resolvido no engine v0.43.4.** Os jobs não usam mais
+  `uvx --from git+https` anônimo: cada job faz checkout do engine (commit do workflow) em
+  `.hermes-engine`, com o token da App Hermes Leitura (só Contents: read do engine) ou, sem ela, o
+  `GITHUB_TOKEN`, e roda `uvx --from ./.hermes-engine`. O `hermes-engine` pode ficar **interno**.
+  Com ele interno ou privado, configure:
+  1. App Hermes Leitura instalada no `.github` **e no `hermes-engine`** (`hermes apps conferir`
+     avisa se faltar); `HERMES_LEITURA_CLIENT_ID` (variable) e `HERMES_LEITURA_CHAVE` (secret) na
+     org, visíveis aos repositórios do Hermes e ao `.github`.
+  2. No `hermes-engine`: *Settings → Actions → General → Access: Accessible from repositories in
+     the organization* (os workflows reutilizáveis).
+  3. Callers repassando `HERMES_LEITURA_CHAVE`, inclusive o `hermes-governanca` do `.github`
+     (template do engine v0.43.4). O `hermes-bump` do `.github` faz checkout do engine com o token
+     da App Governança (instalada no engine).
+  4. Ícone dos PRs: `identidade.icone` com URL acessível, ou `icone: ""` (sem ícone).
+  5. Devs que rodam o `make` dos repositórios do `hermes novo` ou instalam o CLI:
+     `gh auth login && gh auth setup-git` uma vez.
 
-  Recomendação: (1) para migrar já; (2) como evolução, se a empresa proibir repo público.
+  Ainda pede repositório público: nada do Hermes. Só o exemplo local `examples/cluster-local`
+  (Argo CD sem credenciais) e o pacote `hermes-liquibase`, que nasce privado (dar acesso, ver §1).
 - [ ] **B2. "Exigir SHA completo" nas Actions (decisão).** Os callers usam a **tag**
   (`uses: NOVA_ORG/hermes-engine/.github/workflows/ci.yml@hermes/vX.Y.Z`), de propósito: a
   identidade da assinatura das imagens contém a tag (ADR 0027). Se a org ou a Enterprise ligar
@@ -42,7 +47,7 @@ Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ig
 
   | Repositório | Vai? | Visibilidade na org nova |
   |---|---|---|
-  | `hermes-engine` | sim | pública (B1) ou interna |
+  | `hermes-engine` | sim | interna (B1, engine v0.43.4+) |
   | `.github` | sim | **interna** (exige a App Leitura) |
   | `hermes-portal` | sim | interna |
   | `hermes-docs` | sim | interna (Pages privado) |
@@ -94,7 +99,7 @@ Quem faz: owner da `NOVA_ORG` (e, para políticas da Enterprise, um admin da Ent
   (o Dagger sobe contêineres), saída para `ghcr.io`, `registry.dagger.io`, PyPI e GitHub; ajuste
   `runner` no `hermes-org.yml`.
 - [ ] **Packages (GHCR)**: Settings → Packages → permitir criar pacotes **privados e internos**
-  (público, só se B1 for a opção 1 e a hermes-liquibase também for pública).
+  (o engine fica interno desde a v0.43.4; ver B1).
 - [ ] **Visibilidade padrão interna**: Settings → Member privileges → criação de repositório só
   privado/interno; membros sem criar repo público. O portal cria repos privados ou internos.
 - [ ] **Merge queue**: disponível em repo privado no Enterprise Cloud. O `hermes-org.yml` já pede
@@ -138,7 +143,7 @@ Para cada repositório que vai (D1), troque `R` e a visibilidade:
 - [ ] Crie o repo vazio, sem README:
 
   ```bash
-  gh repo create NOVA_ORG/R --internal --disable-wiki   # hermes-engine: --public se B1 = opção 1
+  gh repo create NOVA_ORG/R --internal --disable-wiki
   ```
 
 - [ ] **Antes do push**, desligue Actions no repo novo (evita disparos de `push` na branch
@@ -212,7 +217,7 @@ Três Apps, cada uma com o mínimo (ADR 0027; `src/hermes/domain/github_apps.py`
 | App | Permissões (exatas, do código) | Instalar em | Chave | Client ID |
 |---|---|---|---|---|
 | **Governança** | Repositório: Actions **read**, Administration **write**, Contents **write**, Environments **read**, Metadata **read**, Pull requests **write**, Secrets **read**, Variables (actions_variables) **write**, Workflows **write**. Org: Variables (organization_actions_variables) **write**, Secrets (organization_secrets) **read** | `.github`, `hermes-engine` e todos os repos de `governanca.repositorios` | secret `HERMES_GOVERNANCA_CHAVE` **só** no environment `hermes-governanca` do `.github` | variable da org `HERMES_GOVERNANCA_CLIENT_ID` |
-| **Leitura** | Contents **read**, Metadata **read**, Org: Members **read** | só `.github` (+ `hermes-engine` se B1 = opção 2) | secret **da org** `HERMES_LEITURA_CHAVE` | variable da org `HERMES_LEITURA_CLIENT_ID` |
+| **Leitura** | Contents **read**, Metadata **read**, Org: Members **read** | `.github` e `hermes-engine` (B1) | secret **da org** `HERMES_LEITURA_CHAVE` | variable da org `HERMES_LEITURA_CLIENT_ID` |
 | **Entrega** | Contents **write**, Pull requests **write**, Metadata **read**, Org: Members **read** | só repos de produto (**nunca** engine nem `.github`) | secret `HERMES_ENTREGA_CHAVE` no environment `hermes-entrega` de **cada** repo de produto | variable da org `HERMES_ENTREGA_CLIENT_ID` |
 
 Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
@@ -555,7 +560,7 @@ O sandbox continua intacto até o fim (por isso o push em vez da transferência)
 
 | # | Decisão | Onde |
 |---|---|---|
-| B1 | Engine público ou mudança para instalar com credencial | seção 0 |
+| B1 | Resolvido no engine v0.43.4 (engine interno com a App Leitura) | seção 0 |
 | B2 | Pinagem por SHA na org contra caller por tag | seção 0 |
 | D2 | Registry (GHCR ou interno + espelho) | seções 0, 9 |
 | D3 | Retorno do Argo antes de promover (relay) ou `confirmar: false` | seções 0, 9 |
