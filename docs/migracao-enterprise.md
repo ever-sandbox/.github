@@ -8,7 +8,7 @@ públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a o
   (na pasta de trabalho, fora dos repositórios). Este roteiro diz **o que fazer e em que ordem**; o
   inventário diz **onde está cada valor**.
 - Script de apoio: `scripts/bootstrap-enterprise.sh` no repositório `.github` (simulação por padrão).
-- Base: engine `hermes/v0.43.2`. Se uma versão nova sair antes da migração, use a mais nova.
+- Base: engine `hermes/v0.43.4`. Se uma versão nova sair antes da migração, use a mais nova.
 
 Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
 
@@ -172,7 +172,7 @@ Para cada repositório que vai (D1), troque `R` e a visibilidade:
     gh release view "$tag" -R ORG_ANTIGA/hermes-engine --json body --jq .body > /tmp/notas.md
     gh release create "$tag" -R NOVA_ORG/hermes-engine --verify-tag --title "$tag" --notes-file /tmp/notas.md --latest=false
   done
-  gh release edit hermes/v0.43.2 -R NOVA_ORG/hermes-engine --latest
+  gh release edit hermes/v0.43.4 -R NOVA_ORG/hermes-engine --latest
   ```
 
   A data da Release conta como o dia da versão nos anéis: a recriada fica com a data de hoje,
@@ -191,7 +191,7 @@ Para cada repositório que vai (D1), troque `R` e a visibilidade:
   da tag:
 
   ```bash
-  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.43.2
+  gh workflow run hermes-liquibase.yml -R NOVA_ORG/hermes-engine --ref hermes/v0.43.4
   ```
 
   Confira se saiu `ghcr.io/nova_org/hermes-liquibase:0.43.2` (além de `sha-<sha7>`). Se o
@@ -228,7 +228,8 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 - [ ] Crie (**manual**: o GitHub pede uma confirmação no navegador por App):
 
   ```bash
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.2" \
+  gh auth setup-git   # engine interno: o git usa o login do gh
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.4" \
     hermes apps criar NOVA_ORG --config hermes-org.yml --prefixo "Hermes NOVA_ORG"
   ```
 
@@ -290,7 +291,7 @@ Todas privadas, sem webhook e sem eventos. Para quê serve cada permissão:
 | Campo | Valor na org nova |
 |---|---|
 | `engine.repo` | `NOVA_ORG/hermes-engine` |
-| `engine.ref` | `hermes/v0.43.2` (igual aos callers) |
+| `engine.ref` | `hermes/v0.43.4` (igual aos callers) |
 | `registry` | `ghcr.io/nova_org` (minúsculo) ou o registry interno (D2) |
 | `runner` | `ubuntu-latest` ou o label do runner próprio |
 | `aprovadores_padrao` | times, não pessoas: `[NOVA_ORG*plataforma-hermes]` |
@@ -357,8 +358,8 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] Bootstrap em simulação e depois aplicado (precisa de `gh` como owner da `NOVA_ORG`):
 
   ```bash
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.2 --squad <squad>
-  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.2 --squad <squad> --apply
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.4 --squad <squad>
+  scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA --engine-ref hermes/v0.43.4 --squad <squad> --apply
   ```
 
   Ele cria times, variables da org, libera os workflows do engine e o environment
@@ -367,7 +368,7 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 - [ ] `setup org` em simulação, com o `hermes-org.yml` novo:
 
   ```bash
-  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.2" \
+  uvx --from "git+https://github.com/NOVA_ORG/hermes-engine@hermes/v0.43.4" \
     hermes setup org NOVA_ORG --config hermes-org.yml
   ```
 
@@ -496,7 +497,7 @@ hermes:
 - `.github` sempre no anel 0 (o `setup org` e a simulação precisam conhecer os campos novos).
 - `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` não recebem bump (não
   chamam o engine por caller de produto).
-- [ ] Todos os repos começam na mesma versão (`hermes/v0.43.2`) porque vêm do sandbox já nela.
+- [ ] Todos os repos começam na mesma versão (`hermes/v0.43.4`) porque vêm do sandbox já nela.
 - [ ] Primeiro bump: na próxima versão do engine, `gh workflow run hermes-bump.yml -R NOVA_ORG/.github -f dry-run=true`,
   leia o plano e rode sem `dry-run`. Espera-se PR só no anel 0 no dia da Release.
 - [ ] Para segurar: issue no `.github` com a etiqueta `hermes-segurar-anel` (crie a etiqueta).
@@ -514,9 +515,9 @@ Rode na ordem; cada item depende do anterior.
 - [ ] Workflow `hermes-governanca` do `.github` (Run workflow) verde, usando a App (sem `⚠` de PAT
   no resumo).
 - [ ] PR no `.github` mexendo no `hermes-org.yml` → check `simular` verde, comentário com o resultado.
-- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.43.2` é a
+- [ ] `git ls-remote --tags` igual entre sandbox e org nova no engine; Release `hermes/v0.43.4` é a
   "latest".
-- [ ] Tag protegida: `git push --delete origin hermes/v0.43.2` no engine é **recusado**.
+- [ ] Tag protegida: `git push --delete origin hermes/v0.43.4` no engine é **recusado**.
 - [ ] Push direto na `main` de um produto é **recusado** (ruleset `hermes-main`).
 - [ ] Commit com um segredo de teste (ex.: token falso no formato do GitHub) é barrado pelo
   **push protection**.
