@@ -45,7 +45,8 @@ Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ig
   "Require actions to be pinned to a full-length commit SHA", confirme que o workflow reutilizável
   da própria org fica de fora; se não ficar, **não ligue** essa opção (a regra GOV-ACT-002 das
   `hermes-politicas` já aceita reutilizável da própria org em tag protegida).
-- [ ] **D1. Quais repositórios vão (decisão).** Sugestão:
+- [x] **D1. Quais repositórios vão — decidido: todos os não arquivados** (plataforma e produtos,
+  `migrar-repos.sh --todos`). Visibilidade:
 
   | Repositório | Vai? | Visibilidade na org nova |
   |---|---|---|
@@ -55,7 +56,7 @@ Resolva estes itens antes do passo 1. Os dois primeiros quebram o CI se forem ig
   | `hermes-docs` | sim | interna (Pages privado) |
   | `hermes-politicas` | sim | interna |
   | `sandbox-single`, `tutorial-validacao` | sim, como canários do anel 0 | interna |
-  | `demo-varejo-loja`, `demo-teste-novo` | não (demonstração); recrie pelo portal se quiser | — |
+  | produtos (`demo-varejo-loja`, `demo-teste-novo` e os demais) | sim, com as imagens implantadas (`--copiar-imagens`) | interna |
   | arquivados (`hermes`, `hermes-sandbox`, `org-governance`) | não | — |
 
 - [ ] **D2. Registry alcançável pelo cluster (decisão).** GHCR da org nova (`ghcr.io/nova_org`,
@@ -140,19 +141,68 @@ perde (Releases) se recria a partir das tags.
 > No `--mirror` puro, o GitHub recusa `refs/pull/*` (somente leitura) e o push tem semântica de
 > force. Use o push explícito abaixo: só branches e tags, sem `+`, sem force.
 
-**Com o script** (faz os passos abaixo em todos os repositórios, sem force, e confere os overlays
-de prod sem digest; desde o engine v0.44.0 a imagem é `<registry>/<repositório>/<target>`, então
-o mesmo ID de target em dois repositórios não colide):
+**Com o script** (faz os passos abaixo em todos os repositórios, sem force; desde o engine
+v0.44.0 a imagem é `<registry>/<repositório>/<target>`, então o mesmo ID de target em dois
+repositórios não colide). Sem `--apply` ele só simula e não escreve nada em nenhuma das orgs.
 
-```bash
-scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA                       # simulação
-scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --apply               # cria e copia
-# depois do passo 6 (ruleset no lugar):
-scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --trocar-refs --apply # PR por repo
-```
+| Opção | O que faz |
+|---|---|
+| `--todos` | Todos os repositórios não arquivados da origem: plataforma **e produtos**. Mostra quais são plataforma (`hermes-engine`, `.github`, `hermes-portal`, `hermes-docs`, `hermes-politicas`) e quais são produto, e copia a plataforma primeiro. Sem `--todos` nem `--repo`, só a plataforma; `--repo R` (repetível) escolhe |
+| `--engine-ref hermes/vX.Y.Z` | Versão do engine que os repositórios copiados passam a usar (padrão: a tag `hermes/v*` mais nova do `hermes-engine` da origem). Recusa versão antes da v0.44.0 |
+| `--registry R` | Registry da org nova (padrão: `ghcr.io/<nova_org>`) |
+| `--copiar-imagens` | Copia cada digest implantado (overlays de todos os ambientes, aplicação e `-banco`) para `<registry novo>/<repositório>/<target>@<mesmo digest>` e a `imagem_base` do Liquibase (mesma etiqueta). Usa `crane`, `oras`, `docker buildx imagetools` ou `skopeo`, o primeiro que achar, e confere o digest depois da cópia |
+| `--trocar-refs` | Abre em cada repositório o PR `chore: referências da org NOVA_ORG` (abaixo) |
+| `--apply` | Executa |
 
-Sem `--repo`, leva os repositórios da plataforma; repita `--repo R` para escolher (canários e
-produtos). Variables e secrets do próprio repositório aparecem como pendência: recrie à mão.
+**Ordem para levar tudo** (plataforma e produtos):
+
+1. **Pré-voo, com a origem ainda viva:**
+   `scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --todos --copiar-imagens --trocar-refs`
+   (simulação). Leia as pendências da seção 3 do script, *o que fica na origem*:
+   - **PRs abertos.** PRs não viajam (só a branch). Faça o merge ou feche os do Hermes
+     (`hermes/promover-*`, `hermes/candidata-*`, `hermes/hotfix-*`, `hermes/rollback-*`,
+     `hermes/bump-*`) antes de copiar: na org nova o Hermes abre a promoção de novo. Os do
+     Dependabot ele mesmo reabre.
+   - **Issues com etiqueta `hermes*`** (pedido de repositório novo no `.github`, segurar anel):
+     resolva antes ou recrie na org nova.
+   - **Environments** e as regras deles: o `hermes setup org` recria os do Hermes; regras,
+     variables e secrets de environment que não são do Hermes, à mão.
+   - **Histórico de deployments:** não viaja; as métricas DORA recomeçam do zero.
+   - **Alertas** do Dependabot, code scanning e secret scanning: não viajam; o GHAS da org nova
+     varre de novo. Justificativas de alertas dispensados: anote antes.
+   - **Webhooks, deploy keys e GitHub Pages:** recrie no destino (o secret do webhook e a chave
+     privada não saem do GitHub; o endereço do Pages muda).
+   - **Variables e secrets do repositório** (seção 6 do script): recrie à mão; secret nunca é lido.
+   - **Versão do engine de cada repositório** (seção 2): antes da v0.43.4 o engine é instalado por
+     `git+https` anônimo e quebra com engine privado; antes da v0.44.0 a imagem tem o nome antigo.
+     O PR de referências leva todos para a `--engine-ref`, então nenhum produto chega na org nova
+     numa versão que quebra.
+2. **Congele a origem.** Avise os times: sem merge, promoção nem bump na `ORG_ANTIGA` da cópia até
+   o merge dos PRs de referências. O que entrar na origem depois da cópia não vai (rodar de novo
+   acrescenta o que falta, sem force; divergência aparece como erro).
+3. `bootstrap-enterprise.sh --apply` (seções 1, 5 e 6), se ainda não rodou.
+4. **Copie:** `scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --todos --copiar-imagens --apply`
+   (precisa de login nos dois registries: `crane auth login ghcr.io`, `docker login` ou equivalente).
+5. Passo 6 deste roteiro (`hermes setup org --apply`): ruleset, fila de merge e environments.
+6. **PRs de referências:** `scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --todos --trocar-refs --apply`.
+   Cada PR troca:
+   - a org nos callers (`uses:`), `engine.repo`, `CODEOWNERS`, aprovadores `org*time`, endereço do
+     Pages e o registry (`imagem_base`, textos);
+   - a **versão do engine** para a `--engine-ref`: `uses: NOVA_ORG/hermes-engine/...@hermes/vX`,
+     `engine-ref:`, `engine.ref` do `hermes.yml` e do `hermes-org.yml` e o `uvx` do `Makefile`;
+   - os **overlays** (`infra/kubernetes/kustomize/<target>/overlays/<ambiente>/kustomization.yaml`):
+     cada entrada de `images:` mantém o `name` (a chave que a base usa) e ganha
+     `newName: <registry novo>/<repositório>/<target>` (ou `-banco`) com o **mesmo digest**,
+     exatamente como a promoção do engine v0.44+ grava (ADR 0039). O `hermes-origem.yaml` passa a
+     registrar a imagem nova. A base, o `banco.yaml`, as candidatas (`infra/releases/`), os
+     hotfixes (`.hermes/`), CHANGELOG e ADRs ficam como estão.
+7. Merge dos PRs: plataforma primeiro (`.github`), depois os produtos. Siga as seções 3 a 10.
+
+**Imagens copiadas e assinaturas.** A cópia leva o manifesto e as camadas, não as assinaturas nem
+as atestações (cosign): elas estão presas à identidade do workflow da org antiga e não valeriam na
+nova. Enquanto isso, o Argo CD do cluster novo roda os digests copiados (o digest é o mesmo); a
+próxima promoção de cada produto precisa de um build novo na `main` da org nova, que assina com a
+identidade nova.
 
 **À mão**, para cada repositório que vai (D1), troque `R` e a visibilidade:
 
@@ -194,9 +244,10 @@ produtos). Variables e secrets do próprio repositório aparecem como pendência
   A data da Release conta como o dia da versão nos anéis: a recriada fica com a data de hoje,
   o que só adianta o anel 0 (inofensivo).
 - [ ] Trocar as referências à org antiga (callers `uses:`, `engine.repo`, `registry`, CODEOWNERS,
-  `mkdocs.yml`, `imagem_base`, overlays do Kustomize). A lista completa está no
-  `MIGRACAO-INVENTARIO.md`; a seção 7 do script mostra o que sobrou em cada repo. Faça por PR em
-  cada repo, depois do passo 6 (com o ruleset já no lugar).
+  `mkdocs.yml`, `imagem_base`, versão do engine, overlays do Kustomize com `newName`). A lista
+  completa está no `MIGRACAO-INVENTARIO.md`; a seção 7 do script (`--trocar-refs`) faz o PR e
+  mostra o que sobrou em cada repo. Faça por PR em cada repo, depois do passo 6 (com o ruleset já
+  no lugar).
 - [ ] Marque os repos do sandbox como **somente leitura** só depois do passo 10 (não arquive antes:
   são o rollback).
 
@@ -216,10 +267,13 @@ produtos). Variables e secrets do próprio repositório aparecem como pendência
 - [ ] Pacote `hermes-liquibase` → Package settings → **Manage Actions access**: dê leitura a cada
   repositório com banco (ou visibilidade interna + acesso pelos repos). O cluster precisa de leitura
   também (seção 9).
-- [ ] Imagens de produto (`<repositório>/<target>` e `<repositório>/<target>-banco`) **não se
-  copiam**: a assinatura delas
-  aponta para o workflow do engine do sandbox e não vale na org nova. Cada produto faz um push novo
-  na `main` (build + assinatura na org nova) antes da primeira promoção.
+- [ ] Imagens de produto **implantadas** (`<repositório>/<target>` e `<repositório>/<target>-banco`
+  dos overlays): `migrar-repos.sh --copiar-imagens --apply` copia cada digest para o nome novo,
+  com o mesmo digest, e a `imagem_base` do Liquibase com a mesma etiqueta. As assinaturas e
+  atestações **não** vão (apontam para o workflow do engine do sandbox e não valem na org nova):
+  o cluster novo roda os digests copiados, e cada produto faz um push novo na `main` (build +
+  assinatura na org nova) antes da primeira promoção. No GHCR, dê leitura de cada pacote copiado
+  ao repositório (*Manage Actions access*) e ao token do cluster.
 - [ ] Imagens de terceiros (Liquibase, Node, distroless, .NET) vêm de registries públicos fixadas
   por digest; só mudam se a empresa exigir espelho (D2).
 - [ ] Portal: publique a imagem do portal no registry escolhido (`docker build` do `hermes-portal`).
@@ -485,12 +539,14 @@ O portal **não pode** reaproveitar credencial do sandbox: o client secret do OA
   `https://github.com/ORG_ANTIGA/<repo>.git` para `https://github.com/NOVA_ORG/<repo>.git`.
   Com repos internos, o Argo precisa de credencial: GitHub App só leitura (Contents: read) ou deploy
   key por repo, num `repo-creds` com prefixo `https://github.com/NOVA_ORG/`.
-- [ ] **Imagens**: a base e os overlays (`infra/kubernetes/kustomize/<target>/`) trocam
-  `ghcr.io/ORG_ANTIGA/...` pelo registry novo, já no nome `<registry>/<repositório>/<target>`
-  (`image:` da base, `name` das entradas de `images:` e `imagem:` do `banco.yaml`; apague o
-  `newName`, se houver). Faça no PR de troca de referências do produto (passo 2) e espere o
-  primeiro build. No GHCR cada imagem é um pacote próprio: o token do cluster precisa ler cada
-  `<repositório>/<target>` (e `-banco`).
+- [ ] **Imagens**: o PR de referências do produto (passo 2) já aponta os overlays
+  (`infra/kubernetes/kustomize/<target>/overlays/<ambiente>/`) para o registry novo: o `name`
+  fica (é a chave que a base e o `banco.yaml` usam) e `newName: <registry>/<repositório>/<target>`
+  leva o mesmo digest, como a promoção do engine v0.44+ faz. Com `--copiar-imagens`, esses
+  digests já estão no registry novo e o Argo CD do cluster novo sincroniza sem build. Tirar o
+  `newName` (trocar `image:` da base, `imagem:` do `banco.yaml` e `name` dos overlays pelo nome
+  novo) é opcional e fica para depois, num PR próprio. No GHCR cada imagem é um pacote próprio:
+  o token do cluster precisa ler cada `<repositório>/<target>` (e `-banco`).
 - [ ] **imagePullSecret** em cada namespace de ambiente, com leitura no registry novo (GHCR:
   token de conta de serviço com `read:packages`; GitHub App não serve para o GHCR).
 - [ ] D3: relay/runner para o retorno do Argo ou `implantacao.confirmar: false`.
@@ -517,7 +573,8 @@ hermes:
 - `.github` sempre no anel 0 (o `setup org` e a simulação precisam conhecer os campos novos).
 - `hermes-engine`, `hermes-portal`, `hermes-docs`, `hermes-politicas` não recebem bump (não
   chamam o engine por caller de produto).
-- [ ] Todos os repos começam na mesma versão (`hermes/v0.45.0`) porque vêm do sandbox já nela.
+- [ ] Todos os repos começam na mesma versão (`hermes/v0.45.0`): o PR de referências do
+  `migrar-repos.sh` fixa a `--engine-ref` em cada um, mesmo nos que estavam numa versão antiga.
 - [ ] Primeiro bump: na próxima versão do engine, `gh workflow run hermes-bump.yml -R NOVA_ORG/.github -f dry-run=true`,
   leia o plano e rode sem `dry-run`. Espera-se PR só no anel 0 no dia da Release.
 - [ ] Para segurar: issue no `.github` com a etiqueta `hermes-segurar-anel` (crie a etiqueta).
