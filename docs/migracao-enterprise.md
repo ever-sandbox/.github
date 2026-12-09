@@ -9,7 +9,9 @@ públicos) para uma org do **GitHub Enterprise Cloud** com GHAS. Neste texto a o
   inventário diz **onde está cada valor**.
 - Scripts de apoio no repositório `.github` (os dois simulam por padrão; `--apply` executa):
   `scripts/bootstrap-enterprise.sh` prepara a org (seções 1, 5 e 6) e `scripts/migrar-repos.sh`
-  leva os repositórios e abre os PRs de referências (seção 2).
+  leva os repositórios e abre os PRs de referências (seção 2). Nenhum dos dois sobrescreve o que
+  a org de destino já tem (seção 2, *Org de destino que já tem repositórios*). Testes sem rede:
+  `scripts/testes/migrar-repos.sh`.
 - Base: engine `hermes/v0.45.0`. Se uma versão nova sair antes da migração, use a mais nova.
 
 Legenda: `[ ]` a fazer · **(decisão)** alguém precisa escolher antes · **(manual)** não tem API.
@@ -158,7 +160,10 @@ repositórios não colide). Sem `--apply` ele só simula e não escreve nada em 
 
 1. **Pré-voo, com a origem ainda viva:**
    `scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --todos --copiar-imagens --trocar-refs`
-   (simulação). Leia as pendências da seção 3 do script, *o que fica na origem*:
+   (simulação). Na seção 4 do script, a **situação de cada repositório no destino** (`ausente`,
+   `vazio`, `copia-nossa` ou `existente`): se algum for `existente` (o `.github` de uma org em uso,
+   por exemplo), leia antes [Org de destino que já tem repositórios](#org-de-destino-que-já-tem-repositórios-ex-github).
+   Leia as pendências da seção 3 do script, *o que fica na origem*:
    - **PRs abertos.** PRs não viajam (só a branch). Faça o merge ou feche os do Hermes
      (`hermes/promover-*`, `hermes/candidata-*`, `hermes/hotfix-*`, `hermes/rollback-*`,
      `hermes/bump-*`) antes de copiar: na org nova o Hermes abre a promoção de novo. Os do
@@ -204,7 +209,8 @@ nova. Enquanto isso, o Argo CD do cluster novo roda os digests copiados (o diges
 próxima promoção de cada produto precisa de um build novo na `main` da org nova, que assina com a
 identidade nova.
 
-**À mão**, para cada repositório que vai (D1), troque `R` e a visibilidade:
+**À mão**, para cada repositório que vai (D1) e está `ausente` ou `vazio` no destino (nunca num
+`existente`: lá é o modo mesclar), troque `R` e a visibilidade:
 
 - [ ] Crie o repo vazio, sem README:
 
@@ -230,6 +236,8 @@ identidade nova.
   ```
 
 - [ ] Default branch = `main`; religue Actions: `gh api -X PUT repos/NOVA_ORG/R/actions/permissions -F enabled=true`.
+  (O script guarda como as Actions estavam e volta igual: desligadas continuam desligadas e a
+  lista de ações permitidas fica.)
 - [ ] **Releases do engine** (só o `hermes-engine` tem Releases; elas não têm anexos). Recrie com o
   mesmo texto; o `--verify-tag` garante que a tag já existe:
 
@@ -250,6 +258,96 @@ identidade nova.
   no lugar).
 - [ ] Marque os repos do sandbox como **somente leitura** só depois do passo 10 (não arquive antes:
   são o rollback).
+
+### Org de destino que já tem repositórios (ex.: `.github`)
+
+Uma org Enterprise em uso quase sempre já tem o `.github` (README do perfil em `profile/README.md`,
+workflow templates, templates de issue e PR, `CODEOWNERS`, workflows próprios, rulesets) e pode ter
+outros repositórios com o mesmo nome dos nossos. **Nada disso pode ser apagado nem sobrescrito.**
+
+**Pré-checagem** (antes de qualquer `--apply`, só lê):
+
+- [ ] `scripts/migrar-repos.sh --org NOVA_ORG --from ORG_ANTIGA --todos` e leia a seção 4. Cada
+  repositório aparece com a situação no destino:
+
+  | Situação | Quer dizer | O que o script faz |
+  |---|---|---|
+  | `ausente` | não existe | cria e copia branches, tags e Releases |
+  | `vazio` | existe sem nenhum commit | copia |
+  | `copia-nossa` | todos os commits do destino vieram da origem (cópia anterior; branches `hermes/*` e `chore/migracao-org-*` não contam) | completa a cópia (push sem force) |
+  | `existente` | tem commits que não vieram da origem | **modo mesclar** (abaixo) |
+
+- [ ] Para cada `existente`, mostre o plano aos donos do repositório (arquivos novos e conflitos)
+  e combine o `--apply` com eles.
+- [ ] Veja o que a org já tem com o mesmo nome que o Hermes usa:
+  `scripts/bootstrap-enterprise.sh --org NOVA_ORG --from ORG_ANTIGA` (simulação) mostra
+  `existe (igual)` ou `existe (diferente: manter)` para as variables da org, os times e o
+  environment `hermes-governanca`. Rulesets do `.github`:
+  `gh api repos/NOVA_ORG/.github/rulesets --jq '.[].name'`.
+
+**Modo mesclar** (repositório `existente`):
+
+- **Nunca**: push de branches ou tags da origem, troca da branch padrão, liga/desliga das Actions,
+  outra configuração do repositório, Releases. Variables e secrets do repositório: o script não
+  grava nenhum (só lista); se já existem no destino, a pendência diz para manter os de lá.
+- **Faz**: clona a branch padrão do destino, cria a branch `hermes/adocao` e acrescenta os
+  arquivos da branch padrão da origem que **não existem** no mesmo caminho do destino, já com as
+  trocas do `--trocar-refs` (org, registry, versão do engine, overlays). No `.github` isso é o
+  `hermes-org.yml`, os `.github/workflows/hermes-*.yml`, os `scripts/` e este roteiro.
+  - arquivo igual: pula;
+  - arquivo com outro conteúdo (ou um caminho em que o destino tem arquivo no lugar de pasta):
+    **conflito**. Não é tocado: aparece no corpo do PR e nas pendências com uma dica
+    (`CODEOWNERS` e `README`: una à mão; `hermes-org.yml`: una antes do `setup org`; workflow com o
+    mesmo nome; arquivos da comunidade como `profile/`, templates de issue e PR: fica o deles);
+  - submódulo: não vai (pendência).
+- Abre **um** PR, `chore: adoção do Hermes na org NOVA_ORG`, na branch padrão deles (só com
+  `--apply`). PR já aberto: não reescreve a branch. Branch `hermes/adocao` sem PR: para com erro.
+- O `--trocar-refs` pula esses repositórios: as trocas já vão no PR de adoção, só nos arquivos
+  novos. Os arquivos que já eram do destino ficam como estão.
+- Os conflitos se resolvem à mão, num PR à parte, com os donos. No `.github`, por exemplo: o
+  `CODEOWNERS` e o `profile/README.md` deles ficam; acrescente as linhas que o Hermes precisar.
+- `--copiar-imagens` nunca grava por cima de uma etiqueta que já existe no registry novo com
+  outro digest (vira pendência).
+- Depois do merge do PR de referências de um repositório copiado, a branch padrão no destino tem
+  um commit que a origem não tem: rodar o script de novo mostra esse repositório como `existente`,
+  e o modo mesclar não acha nada a fazer. É esperado.
+
+**`.github` que já existia: o que o `hermes setup org` faz nele** (engine v0.45; o workflow
+`hermes-governanca` reaplica todo dia e a cada mudança no `hermes-org.yml`, então mudança manual
+nestes pontos volta no dia seguinte):
+
+| O que o `hermes setup org --apply` faz | Onde | Risco numa org em uso |
+|---|---|---|
+| Grava `hermes-org.yml`, `.github/workflows/hermes-governanca.yml` e `hermes-novo-repo.yml` | `.github` | Com a branch padrão **sem proteção**, grava **direto** nela e **sobrescreve** arquivo com o mesmo caminho. Com proteção, abre o PR `hermes/governanca` (e reescreve essa branch se ela já existir) |
+| Ruleset `hermes-org`: PR obrigatório com `aprovacoes_minimas`, code owners (com `code_owners: true`), sem force push, sem apagar a branch, histórico linear | `.github`, **sempre** (mesmo fora de `governanca.repositorios`) | Push direto na branch padrão do `.github` deixa de funcionar; com `code_owners: true`, o `CODEOWNERS` deles passa a exigir aprovação. Ruleset com o mesmo nome é substituído; os outros não são tocados |
+| Environment `hermes-governanca`: tira revisores e espera e **apaga** as regras de branch e de tag que não sejam a branch padrão | `.github` | Só esse environment (nome do Hermes) |
+| Etiquetas do pedido de repositório | `.github` | Só cria as que faltam |
+| Variables da org `HERMES_ENGINE_REPO`, `HERMES_ENGINE_REF`, `HERMES_REGISTRY`, `HERMES_RUNNER` | org | **Sobrescreve** com o valor do `hermes-org.yml` (o bootstrap mantém; o setup org, não) |
+| Variables `HERMES_GOVERNANCA_AMBIENTE` e `HERMES_ENTREGA_AMBIENTE` | repositório | Sobrescreve (nomes do Hermes) |
+| Opções de merge: só squash (sem merge commit nem rebase), apagar a branch no merge, auto-merge, título e corpo do PR no squash | cada repo de `governanca.repositorios` | **Sobrescreve as configurações do repositório** |
+| Ruleset `hermes-main` com o check obrigatório `Hermes CI` (e fila de merge); ruleset das linhas `release/**`, se ligadas | idem | Repositório sem o CI do Hermes não faz mais merge. Mesmo nome: substituído |
+| Secret scanning + push protection | idem | Liga (licença GHAS em repositório privado) |
+| Environments do ciclo (`dev`, `homolog`, `prod`); `hermes-entrega` | idem | Os do ciclo só são criados se faltam; o `hermes-entrega` é corrigido como o `hermes-governanca` |
+| Ruleset `hermes-tags` | `hermes-engine` | Só as tags `hermes/v*` |
+
+Por isso, numa org em uso:
+
+- [ ] **Não ponha o `.github`** (nem outro repositório `existente`) em `governanca.repositorios`
+  sem o acordo dos donos: ficaria só com squash e com o `hermes-main`, que exige o `Hermes CI`.
+- [ ] Rode o `hermes setup org --apply` só **depois do merge do PR de adoção** do `.github`: o
+  `hermes-org.yml` e os callers já estão lá, e ele não grava nada direto.
+- [ ] Combine com os donos do `.github` o ruleset `hermes-org` (PR obrigatório) e, com
+  `code_owners: true`, o efeito do `CODEOWNERS` deles.
+- [ ] Times com o mesmo nome dos do Hermes (`plataforma-hermes`, `hermes-emergencia`,
+  `banco-de-dados`) que já existiam: confira os membros. Quem está no `hermes-emergencia` ganha o
+  bypass do `hermes-main`.
+- [ ] Variable da org com o mesmo nome e outro valor: o bootstrap mantém a de lá e lista; o
+  `setup org` grava a do `hermes-org.yml`. Decida antes qual vale.
+
+Pendências no engine (o comando ainda não protege tudo isso sozinho): sempre propor por PR (nunca
+gravar direto) arquivo do `.github` que não foi gerado pelo Hermes; opção para não aplicar o
+ruleset `hermes-org`; não apagar regras de branch do environment que o Hermes não criou; pedir
+confirmação antes de trocar variable da org e opções de merge que já tinham outro valor.
 
 ### Pacotes (GHCR não migra)
 
@@ -435,7 +533,10 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
 
   Ele cria times, variables da org, libera os workflows do engine e o environment
   `hermes-governanca` (só a `main`, **sem revisores**), e lista os secrets que faltam. Rode de novo
-  quantas vezes quiser.
+  quantas vezes quiser. Numa org em uso ele **não sobrescreve nada**: variable da org ou
+  environment `hermes-governanca` que já existe com outro valor aparece como
+  `existe (diferente: manter)` e vira pendência; só troca com `--sobrescrever`. Time que já
+  existe nunca muda, e secret nunca é gravado.
 - [ ] `setup org` em simulação, com o `hermes-org.yml` novo:
 
   ```bash
@@ -447,6 +548,10 @@ Levantados de todos os `secrets.*` e `vars.*` dos workflows de `hermes-engine`, 
   ruleset das tags `hermes/v*` no engine (criar pode; mover e apagar, não), merge só por squash +
   auto-merge, secret scanning + push protection, environments `dev`/`homolog`/`prod`,
   `hermes-entrega` e `hermes-governanca`, variables da org.
+- [ ] Org em uso (o `.github` ou outro repositório já existia): leia antes o que o `setup org`
+  muda e sobrescreve em [Org de destino que já tem repositórios](#org-de-destino-que-já-tem-repositórios-ex-github),
+  faça o merge do PR de adoção do `.github` e deixe os repositórios deles fora de
+  `governanca.repositorios`.
 - [ ] Aplique: o mesmo comando com `--apply`. Rode **depois** do push dos refs (repo vazio é
   pulado) e de novo depois de guardar as chaves (ele cria as variables `*_AMBIENTE`). Com o `.github`
   já protegido, ele abre PR em vez de gravar: aceite o PR.

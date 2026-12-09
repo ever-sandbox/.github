@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# gh de mentira para os testes do migrar-repos.sh: lê dos repositórios git locais em
+# $FALSO_BASE/<org>/<repo>.git e registra toda escrita em $FALSO_ESTADO/escritas.log.
+set -uo pipefail
+BASE="${FALSO_BASE:?}"
+ESTADO="${FALSO_ESTADO:?}"
+LOG="$ESTADO/escritas.log"
+
+nao_achou() { echo '{"message":"Not Found","status":"404"}'; exit 1; }
+padrao_de() { git -C "$1" symbolic-ref --short HEAD 2>/dev/null || echo main; }
+
+case "${1:-}" in
+  auth) exit 0 ;;
+  pr)
+    shift
+    echo "pr $*" >>"$LOG"
+    repo="" head=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -R) repo="$2"; shift 2 ;;
+        --head) head="$2"; shift 2 ;;
+        --body-file) cp "$2" "$ESTADO/corpo-${repo//\//_}.md"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    touch "$ESTADO/pr-${repo//\//_}-${head//\//_}"
+    exit 0 ;;
+  release) shift; echo "release $*" >>"$LOG"; exit 0 ;;
+  api) shift ;;
+  *) echo "gh-falso: comando não suportado: $*" >&2; exit 3 ;;
+esac
+
+metodo=GET caminho="" jq_expr="" bruto=false args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) metodo="$2"; shift 2 ;;
+    --jq) jq_expr="$2"; shift 2 ;;
+    -H) [[ "$2" == *raw* ]] && bruto=true; shift 2 ;;
+    --silent|--paginate) shift ;;
+    -f|-F) args+=("$1" "$2"); shift 2 ;;
+    --input) args+=("$1" "$2"); shift 2 ;;
+    *) caminho="${1#/}"; shift ;;
+  esac
+done
+
+# Como o gh de verdade: com campos e sem -X, é POST.
+[ "$metodo" != GET ] || [ "${#args[@]}" -eq 0 ] || metodo=POST
+if [ "$metodo" != GET ]; then
+  echo "$metodo $caminho ${args[*]}" >>"$LOG"
+  if [ "$metodo" = POST ] && [[ "$caminho" =~ ^orgs/([^/]+)/repos$ ]]; then
+    for a in "${args[@]}"; do
+      [[ "$a" == name=* ]] && git init -q --bare -b main "$BASE/${BASH_REMATCH[1]}/${a#name=}.git"
+    done
+  fi
+  exit 0
+fi
+
+responder() {
+  if [ -n "$jq_expr" ]; then jq -r "$jq_expr"; else cat; fi
+}
+
+caminho_sem_q="${caminho%%\?*}"
+consulta="${caminho#"$caminho_sem_q"}"
+case "$caminho_sem_q" in
+  user) echo '{"login":"testador","id":1}' | responder ;;
+  orgs/*/actions/*|orgs/*/teams/*) nao_achou ;;
+  orgs/*)
+    [ -d "$BASE/${caminho_sem_q#orgs/}" ] || nao_achou
+    echo '{"plan":{"name":"enterprise"}}' | responder ;;
+  repos/*)
+    IFS=/ read -r _ org repo resto <<<"$caminho_sem_q"
+    bare="$BASE/$org/$repo.git"
+    [ -d "$bare" ] || nao_achou
+    case "$resto" in
+      "") printf '{"default_branch":"%s","visibility":"internal"}\n' "$(padrao_de "$bare")" | responder ;;
+      contents/*)
+        arq="${resto#contents/}" ref="${consulta#*ref=}"
+        [ "$ref" != "$consulta" ] || ref=HEAD
+        git -C "$bare" cat-file blob "$ref:$arq" 2>/dev/null || nao_achou
+        [ "$bruto" = true ] || true ;;
+      pulls)
+        cabeca="${consulta#*head=}"; cabeca="${cabeca%%&*}"; ramo="${cabeca#*:}"
+        if [ -e "$ESTADO/pr-${org}_${repo}-${ramo//\//_}" ]; then
+          printf '[{"html_url":"https://exemplo/%s/%s/pull/1"}]\n' "$org" "$repo" | responder
+        else
+          echo '[]' | responder
+        fi ;;
+      actions/permissions) echo '{"enabled":true,"allowed_actions":"selected"}' | responder ;;
+      releases)
+        if [ -e "$ESTADO/releases-$org-$repo" ]; then echo '[{"tag_name":"v1.0.0"}]' | responder; else echo '[]' | responder; fi ;;
+      *) nao_achou ;;
+    esac ;;
+  *) nao_achou ;;
+esac
