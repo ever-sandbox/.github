@@ -47,6 +47,15 @@ jobs:
           client-id: ${{ vars.HERMES_GOVERNANCA_CLIENT_ID }}
           private-key: ${{ secrets.HERMES_GOVERNANCA_CHAVE }}
           owner: ${{ github.repository_owner }}
+      # O código do engine na versão da org. Com o engine privado ou interno, o token da App
+      # Governança (instalada no engine) lê o repositório; sem App, o PAT ou o GITHUB_TOKEN.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.HERMES_ENGINE_REPO }}
+          ref: ${{ vars.HERMES_ENGINE_REF }}
+          path: .hermes-engine
+          token: ${{ steps.app.outputs.token || secrets.HERMES_PAT || github.token }}
+          persist-credentials: false
       - name: hermes bump
         run: |
           if [ -z "$HERMES_ENGINE_REPO" ] || [ -z "$HERMES_ENGINE_REF" ]; then
@@ -55,7 +64,7 @@ jobs:
           fi
           args=(--org "$HERMES_ORG")
           [ "$HERMES_DRY_RUN" = true ] && args+=(--dry-run)
-          uvx --from "git+https://github.com/$HERMES_ENGINE_REPO@$HERMES_ENGINE_REF" hermes bump "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          uvx --from ./.hermes-engine hermes bump "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
         env:
           HERMES_ENGINE_REPO: ${{ vars.HERMES_ENGINE_REPO }}
