@@ -109,7 +109,7 @@ Quem faz: owner da `NOVA_ORG` (e, para políticas da Enterprise, um admin da Ent
 - [ ] **Merge queue**: disponível em repo privado no Enterprise Cloud. O `hermes-org.yml` já pede
   `fila_de_merge: true`; o `setup org` põe a regra no ruleset.
 - [ ] **Rulesets da org/Enterprise**: confira se já existe ruleset da Enterprise na branch padrão
-  (pode conflitar com o `hermes-main` do Hermes ou bloquear D4). O bypass do Hermes é só do time de
+  (pode conflitar com o `hermes-main` do Hermes). O bypass do Hermes é só do time de
   quebra-vidro.
 - [ ] **SSO/SAML**: se a org usa SAML, autorize o PAT/`gh` de quem roda os comandos
   (`gh auth refresh -h github.com -s admin:org,repo,workflow` e "Configure SSO" no token).
