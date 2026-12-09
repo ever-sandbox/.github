@@ -14,9 +14,9 @@ permissions:
 
 jobs:
   simular:
-    uses: ever-sandbox/hermes-engine/.github/workflows/org-simular.yml@hermes/v0.42.0
+    uses: ever-sandbox/hermes-engine/.github/workflows/org-simular.yml@hermes/v0.42.1
     with:
-      engine-ref: hermes/v0.42.0
+      engine-ref: hermes/v0.42.1
     secrets:
       # App Hermes Leitura (ADR 0027): lê o hermes.yml de cada repositório da org.
       HERMES_LEITURA_CHAVE: ${{ secrets.HERMES_LEITURA_CHAVE }}
