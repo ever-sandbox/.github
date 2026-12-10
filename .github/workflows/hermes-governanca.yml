@@ -24,3 +24,5 @@ jobs:
       HERMES_GOVERNANCA_CHAVE: ${{ secrets.HERMES_GOVERNANCA_CHAVE }}
       # PAT de reserva: só sem token de App (a org pode proibir com governanca.permitir_pat).
       hermes-token: ${{ secrets.HERMES_PAT }}
+      # Opcional: baixa o hermes-engine privado ou interno.
+      HERMES_LEITURA_CHAVE: ${{ secrets.HERMES_LEITURA_CHAVE }}
